@@ -1,10 +1,7 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { getRunnerT } from "@/components/runner/runnerStrings";
-
 // The runner prototype (code and art) loads only when it is opened.
-const RunnerGame = lazy(() =>
-  import("@/components/runner/RunnerGame").then((m) => ({ default: m.RunnerGame })),
-);
+import { LazyRunnerGame as RunnerGame, RunnerBoundary } from "@/components/runner/RunnerBoundary";
 import didacticJesusImg from "@/assets/didactic-jesus.png.asset.json";
 import arkLevel1Img from "@/assets/ark-level-1.png.asset.json";
 import arkLevel2Img from "@/assets/ark-level-2.png.asset.json";
@@ -2749,15 +2746,17 @@ export function Game() {
     </div>
     {showRunner && (
       // Outside the rotated stage: the runner is a portrait game.
-      <Suspense fallback={<div className="fixed inset-0 z-50 bg-black" />}>
-        <RunnerGame
-          lang={language}
-          onExit={() => {
-            setShowRunner(false);
-            music.playHome();
-          }}
-        />
-      </Suspense>
+      <RunnerBoundary onExit={() => setShowRunner(false)}>
+        <Suspense fallback={<div className="fixed inset-0 z-50 bg-black" />}>
+          <RunnerGame
+            lang={language}
+            onExit={() => {
+              setShowRunner(false);
+              music.playHome();
+            }}
+          />
+        </Suspense>
+      </RunnerBoundary>
     )}
     </div>
   );
