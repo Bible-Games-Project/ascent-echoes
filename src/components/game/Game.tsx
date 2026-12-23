@@ -314,7 +314,13 @@ export function Game() {
 
   // Portrait runner prototype. While it is open the landscape canvas loop
   // idles so the two games do not share the frame budget.
+  // The runner prototype opens at launch so it can be tested; its back
+  // button leads to the classic menu. On first launch it opens after the
+  // language picker.
   const [showRunner, setShowRunner] = useState(false);
+  useEffect(() => {
+    try { if (localStorage.getItem("btr_lang_set")) setShowRunner(true); } catch { /* ignore */ }
+  }, []);
   const runnerOpenRef = useRef(false);
   useEffect(() => { runnerOpenRef.current = showRunner; }, [showRunner]);
 
@@ -2626,6 +2632,7 @@ export function Game() {
             setLanguage(l);
             try { localStorage.setItem("btr_lang_set", "1"); } catch { /* ignore */ }
             setShowLangPrompt(false);
+            setShowRunner(true);
           }}
         />
       )}
