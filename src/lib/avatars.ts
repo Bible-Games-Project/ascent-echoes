@@ -2,6 +2,7 @@
 
 import { DEV_MODE_AVAILABLE } from "@/lib/devMode";
 import type { Language } from "@/components/game/questionBank";
+import { fmt, getT, type UIKey } from "@/components/game/i18n";
 
 function isDevModeUnlock(): boolean {
   if (!DEV_MODE_AVAILABLE) return false;
@@ -197,25 +198,31 @@ export interface ProgressInfo {
   requirement: string; // requirement description
 }
 
-export function progressFor(def: AvatarDef, stats: AvatarStats): ProgressInfo {
+/**
+ * Progress towards an avatar unlock. `t` translates the requirement text
+ * (keys from i18n.ts); without it the English text is used.
+ */
+export function progressFor(def: AvatarDef, stats: AvatarStats, t?: (key: UIKey) => string): ProgressInfo {
+  const tr = t ?? getT("en");
   const u = def.unlock;
   const tgt = u.target ?? 0;
-  const mk = (cur: number, req: string): ProgressInfo => ({
-    current: cur, target: tgt, label: `${Math.min(cur, tgt)} / ${tgt}`, requirement: req,
+  const req = (key: UIKey) => fmt(tr(key), { n: tgt });
+  const mk = (cur: number, requirement: string): ProgressInfo => ({
+    current: cur, target: tgt, label: `${Math.min(cur, tgt)} / ${tgt}`, requirement,
   });
   switch (u.kind) {
-    case "default": return { current: 1, target: 1, label: "—", requirement: "Default" };
-    case "correctTotal": return mk(stats.correctTotal, `${tgt} correct answers`);
-    case "highestLevel": return mk(stats.highestLevel, `Reach Level ${tgt}`);
-    case "bestStreak": return mk(stats.bestStreak, `${tgt} answer streak`);
-    case "gamesPlayed": return mk(stats.gamesPlayed, `${tgt} games played`);
-    case "highestScore": return mk(stats.highestScore, `${tgt} pts in one run`);
-    case "bonusesCollected": return mk(stats.bonusesCollected, `Collect ${tgt} bonuses`);
-    case "daysPlayed": return mk(stats.daysPlayed.length, `Play on ${tgt} different days`);
+    case "default": return { current: 1, target: 1, label: "—", requirement: tr("reqDefault") };
+    case "correctTotal": return mk(stats.correctTotal, req("reqCorrect"));
+    case "highestLevel": return mk(stats.highestLevel, req("reqLevel"));
+    case "bestStreak": return mk(stats.bestStreak, req("reqStreak"));
+    case "gamesPlayed": return mk(stats.gamesPlayed, req("reqGames"));
+    case "highestScore": return mk(stats.highestScore, req("reqScore"));
+    case "bonusesCollected": return mk(stats.bonusesCollected, req("reqBonuses"));
+    case "daysPlayed": return mk(stats.daysPlayed.length, req("reqDays"));
     case "allDifficultiesInOneRun": return {
       current: stats.allDifficultiesEver ? 1 : 0, target: 1,
-      label: stats.allDifficultiesEver ? "Done" : "Not yet",
-      requirement: "Answer correctly across all difficulty levels in one run",
+      label: stats.allDifficultiesEver ? tr("done") : tr("notYet"),
+      requirement: tr("reqAllDiff"),
     };
     case "bestRankTop": {
       const cur = stats.bestRank;
@@ -223,7 +230,7 @@ export function progressFor(def: AvatarDef, stats: AvatarStats): ProgressInfo {
         current: cur && cur <= tgt ? 1 : 0,
         target: 1,
         label: cur > 0 ? `#${cur}` : "—",
-        requirement: `Reach Top ${tgt} global rank`,
+        requirement: req("reqRank"),
       };
     }
   }

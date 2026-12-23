@@ -146,3 +146,71 @@ export function buildLevelQuestions(
   // Shuffle the final order so difficulties are interleaved within the level
   return shuffle(out);
 }
+// ----- Daily challenge -----
+
+/** Difficulty mix of the daily challenge (10 questions). */
+export const DAILY_DIST: Record<Difficulty, number> = {
+  easy: 2, medium: 3, hard: 2, expert: 2, impossible: 1,
+};
+export const DAILY_QUESTION_COUNT = 10;
+/** Fixed, moderate pace for the daily challenge (the level 4 pace). */
+export const DAILY_TIME_PER_QUESTION = timePerQuestionForLevel(4);
+
+/** Deterministic PRNG (mulberry32) seeded from a string. */
+export function seededRandom(seed: string): () => number {
+  let h = 1779033703 ^ seed.length;
+  for (let i = 0; i < seed.length; i++) {
+    h = Math.imul(h ^ seed.charCodeAt(i), 3432918353);
+    h = (h << 13) | (h >>> 19);
+  }
+  let a = h >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function seededShuffle<T>(arr: T[], rnd: () => number): T[] {
+  const out = arr.slice();
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(rnd() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
+/**
+ * The daily challenge for `seed` (the UTC date): the same 10 question ids, in
+ * the same order and with the same answer order, in every language. Ids are
+ * picked from the English bank (the reference for every translation) and then
+ * looked up in the player's language, falling back to English when missing.
+ */
+export async function buildDailyQuestions(seed: string, lang: Language): Promise<GameQuestion[]> {
+  await loadQuestionBank(lang);
+  const en = banks.en!;
+  const local = banks[lang] ?? en;
+  const rnd = seededRandom(`btr-daily:${seed}`);
+  const picked: { id: string; difficulty: Difficulty }[] = [];
+  (Object.keys(DAILY_DIST) as Difficulty[]).forEach((difficulty) => {
+    const ids = (en[difficulty] ?? []).map((q) => q[0]).sort();
+    seededShuffle(ids, rnd)
+      .slice(0, DAILY_DIST[difficulty])
+      .forEach((id) => picked.push({ id, difficulty }));
+  });
+  return seededShuffle(picked, rnd).map(({ id, difficulty }) => {
+    const raw =
+      (local[difficulty] ?? []).find((q) => q[0] === id) ??
+      en[difficulty].find((q) => q[0] === id)!;
+    const [, prompt, ...options] = raw;
+    const order = seededShuffle([0, 1, 2], seededRandom(`btr-daily:${seed}:${id}`));
+    return {
+      id,
+      difficulty,
+      prompt,
+      answers: order.map((i) => options[i]) as [string, string, string],
+      safe: order.indexOf(0) as 0 | 1 | 2,
+    };
+  });
+}

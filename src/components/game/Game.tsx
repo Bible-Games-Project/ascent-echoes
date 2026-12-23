@@ -22,15 +22,31 @@ import bonusWebImg from "@/assets/bonus/Bonus_Telarana.png.asset.json";
 import bibleUnlockedImg from "@/assets/bible-unlocked.png.asset.json";
 import trueChristImg from "@/assets/true-christ.png.asset.json";
 import {
+  buildDailyQuestions,
   buildLevelQuestions,
   loadQuestionBank,
   timePerQuestionForLevel,
+  DAILY_QUESTION_COUNT,
+  DAILY_TIME_PER_QUESTION,
   LANGUAGES,
   LANGUAGE_LABELS,
   type Language,
   type GameQuestion,
 } from "./questionBank";
-import { getT, type UIKey } from "./i18n";
+import { daysLabel, fmt, getT, type UIKey } from "./i18n";
+import { loadBibleRefs, isRtl } from "./bibleRefs";
+import { MistakeBanner, type Mistake } from "./MistakeBanner";
+import { RunSummary } from "./RunSummary";
+import { DailyResult, type DailyOutcome } from "./DailyResult";
+import { ConfirmDialog } from "./ConfirmDialog";
+import { dailyMarks, summarizeRun, type AnswerRecord, type RunStats } from "./runLog";
+import {
+  dailyNumber,
+  getDailyStatus,
+  recordDailyResult,
+  utcDateKey,
+  type DailyStatus,
+} from "@/lib/daily";
 import { music } from "@/lib/music";
 import { sfx } from "@/lib/sfx";
 import { DEV_MODE_AVAILABLE } from "@/lib/devMode";
@@ -55,15 +71,20 @@ import { motionFor, scaleMultiplierFor } from "./avatarMotion";
 import { AvatarsOverlay } from "./AvatarsOverlay";
 import { assetUrl } from "@/lib/assetUrl";
 import {
+  fetchMyStanding,
   fetchTop10,
-  getLocalBest,
   getPlayerId,
   getPlayerName,
   NAME_MAX,
   NAME_MIN,
+  qualifiesForTop10,
+  recordLocalBest,
   setPlayerName as savePlayerName,
   submitScore,
+  syncPlayerName,
+  tryFetchTop10,
   type LeaderboardEntry,
+  type Standing,
 } from "@/lib/leaderboard";
 
 // ----- Ark sprite -----
@@ -103,6 +124,8 @@ function getArkSprite(level: number): CanvasImageSource | null {
 }
 
 type GameState = "start" | "playing" | "gameover";
+// "daily": the daily challenge (fixed 10 questions, no leaderboard).
+type RunMode = "normal" | "daily";
 type Lane = 0 | 1 | 2; // 0 left, 1 center, 2 right
 
 function formatRunTime(seconds: number): string {
@@ -119,6 +142,8 @@ function formatRunTime(seconds: number): string {
 interface FallingDecision {
   x: number; // world X position of the answer boats (right -> left)
   safe: Lane;
+  id: string; // question id (Bible reference lookup)
+  correctAnswer: string;
   question: string;
   answers: [string, string, string];
   resolved: boolean;
@@ -238,7 +263,6 @@ export function Game() {
 
   // Leaderboard / player identity
   const [playerName, setPlayerNameState] = useState<string | null>(null);
-  const [showNamePrompt, setShowNamePrompt] = useState(false);
   const [showLangPrompt, setShowLangPrompt] = useState<boolean>(() => {
     try { return !localStorage.getItem("btr_lang_set"); } catch { return true; }
   });
@@ -250,6 +274,30 @@ export function Game() {
   const [isNewBest, setIsNewBest] = useState(false);
   const [enteredTop10, setEnteredTop10] = useState(false);
   const [isWorldRecord, setIsWorldRecord] = useState(false);
+  const [myStanding, setMyStanding] = useState<Standing | null>(null);
+  // Name prompt: "settings" when changing the name from the settings,
+  // "deferred" when the name is first needed (leaderboard), with Skip.
+  const [nameMode, setNameMode] = useState<null | "settings" | "deferred">(null);
+  const nameResolverRef = useRef<((name: string | null) => void) | null>(null);
+  const [showResetConfirm, setShowResetConfirm] = useState(false);
+
+  // Learn from mistakes: per-run answer log and the wrong-answer banner.
+  const [mistake, setMistake] = useState<Mistake | null>(null);
+  const runLogRef = useRef<AnswerRecord[]>([]);
+  const runBestStreakRef = useRef(0);
+  const [runStats, setRunStats] = useState<RunStats | null>(null);
+
+  // Daily challenge
+  const [mode, setMode] = useState<RunMode>("normal");
+  const modeRef = useRef<RunMode>("normal");
+  const dailyRunRef = useRef<{ date: string; questions: GameQuestion[] } | null>(null);
+  const dailyLoadingRef = useRef(false);
+  const [dailyOutcome, setDailyOutcome] = useState<DailyOutcome | null>(null);
+  const [dailyStatus, setDailyStatus] = useState<DailyStatus | null>(null);
+  // Bumped on every run start, so late network answers from a previous run
+  // are ignored; runFinishedRef makes sure a run is finalized only once.
+  const runTokenRef = useRef(0);
+  const runFinishedRef = useRef(true);
 
   // Avatars (cosmetic only)
   const [equippedAvatar, setEquippedAvatar] = useState<AvatarId>("pigeon");
@@ -328,27 +376,16 @@ export function Game() {
     } catch { /* ignore */ }
   }, []);
 
-  // On mount: load player name; if none, prompt before letting them start.
+  // On mount: load the player name. There is no prompt at first launch: the
+  // name is asked for only when it is first needed (see askName).
   useEffect(() => {
-    const n = getPlayerName();
-    setPlayerNameState(n);
-    // Defer the name prompt until after language selection is complete.
-    if (!n) {
-      try {
-        if (localStorage.getItem("btr_lang_set")) setShowNamePrompt(true);
-      } catch { setShowNamePrompt(true); }
-    }
+    setPlayerNameState(getPlayerName());
   }, []);
 
-  // When language selection completes during first-time onboarding and no
-  // name has been stored yet, ask for the name next. We re-check storage
-  // directly to avoid racing the async playerName state hydration on reload
-  // (which would otherwise re-open the prompt on every launch for users who
-  // already have a saved name).
+  // Daily streak and today's status for the main menu.
   useEffect(() => {
-    if (showLangPrompt) return;
-    if (!getPlayerName()) setShowNamePrompt(true);
-  }, [showLangPrompt]);
+    if (state !== "playing") setDailyStatus(getDailyStatus());
+  }, [state]);
 
   // Music routing by app state: menu plays Home, gameplay plays the level
   // track, game over stops music. Level transitions are handled inline.
@@ -374,50 +411,112 @@ export function Game() {
     return () => el.removeEventListener("pointerdown", onDown);
   }, []);
 
-  // When game ends: submit if new best, refresh leaderboard + rank.
-  useEffect(() => {
-    if (state !== "gameover") return;
-    let cancelled = false;
-    const prevBest = getLocalBest();
+  // Keeps the device-local best (dunewalker_best) in sync with the current
+  // run. Dev-mode and daily runs never count.
+  const saveLocalBest = () => {
+    if (devModeRef.current || modeRef.current !== "normal") return;
+    if (scoreRef.current > bestRef.current) {
+      bestRef.current = scoreRef.current;
+      setBestScore(scoreRef.current);
+      try { localStorage.setItem("dunewalker_best", String(scoreRef.current)); } catch { /* ignore */ }
+    }
+  };
+
+  // Resolves with the player's name, asking for it first when there is none.
+  // Resolves with null when the player skips (they are then shown as
+  // "Player" and asked again the next time).
+  const askName = (): Promise<string | null> => {
+    const existing = getPlayerName();
+    if (existing) return Promise.resolve(existing);
+    nameResolverRef.current?.(null);
+    return new Promise((resolve) => {
+      nameResolverRef.current = resolve;
+      setNameMode("deferred");
+    });
+  };
+
+  /**
+   * Ends a run, from game over or from the exit button. Everything local
+   * (personal best, avatar stats, daily streak) is recorded first and
+   * synchronously; the leaderboard comes after, and an error or an offline
+   * device there cannot affect any of it.
+   */
+  const finishRun = (reason: "gameover" | "quit") => {
+    if (runFinishedRef.current) return;
+    runFinishedRef.current = true;
+    const token = runTokenRef.current;
+    const isCurrent = () => token === runTokenRef.current;
     const finalScore = scoreRef.current;
+    const finalLevel = levelRef.current;
+    setRunStats(summarizeRun(runLogRef.current, runBestStreakRef.current));
+    setMistake(null);
     setIsNewBest(false);
     setEnteredTop10(false);
     setIsWorldRecord(false);
     setWorldRank(null);
+
+    if (modeRef.current === "daily") {
+      // Daily runs stay off the leaderboard and the personal best. Quitting
+      // abandons the attempt: it does not count as completed.
+      const run = dailyRunRef.current;
+      if (reason === "quit" || !run) return;
+      const marks = dailyMarks(runLogRef.current, run.questions.length);
+      const rec = recordDailyResult(run.date, marks);
+      setDailyOutcome({
+        date: run.date,
+        marks,
+        official: rec.official,
+        officialMarks: rec.marks,
+        streak: rec.streak,
+        best: rec.best,
+      });
+      setDailyStatus(getDailyStatus());
+      return;
+    }
+
+    if (reason === "gameover") setTopTen(null);
     if (devModeRef.current) {
       // Dev mode runs never touch the leaderboard or saved best.
-      (async () => {
-        const top = await fetchTop10();
-        if (!cancelled) setTopTen(top);
-      })();
-      return () => { cancelled = true; };
+      void tryFetchTop10().then((top) => { if (isCurrent()) setTopTen(top ?? []); });
+      return;
     }
-    (async () => {
-      // Submit first (server keeps GREATEST), then fetch fresh top 10.
+
+    saveLocalBest();
+    const newBest = recordLocalBest(finalScore);
+    if (reason === "gameover") setIsNewBest(newBest);
+    if (finalScore > 0) recordScore(finalScore);
+
+    void (async () => {
+      let top = await tryFetchTop10();
       if (finalScore > 0) {
-        await submitScore(finalScore, levelRef.current);
+        // The name is first needed when the score makes the leaderboard.
+        if (top && qualifiesForTop10(finalScore, top) && !getPlayerName() && isCurrent()) {
+          await askName();
+        }
+        // Submit (server keeps GREATEST), then fetch a fresh top 10.
+        if (await submitScore(finalScore, finalLevel)) top = (await tryFetchTop10()) ?? top;
       }
-      if (finalScore > prevBest) {
-        bestRef.current = finalScore;
-        setBestScore(finalScore);
-        setIsNewBest(true);
-      }
-      const top = await fetchTop10();
-      if (cancelled) return;
-      setTopTen(top);
-      // Derive rank from board position when the player is in the top 10.
+      const standing = await fetchMyStanding();
+      if (!isCurrent()) return;
+      setTopTen(top ?? []);
+      setMyStanding(standing);
       const myId = getPlayerId();
-      const idx = top.findIndex((e) => e.player_id === myId);
-      if (idx >= 0) {
-        const rank = idx + 1;
+      const idx = top ? top.findIndex((e) => e.player_id === myId) : -1;
+      const rank = idx >= 0 ? idx + 1 : standing?.rank ?? null;
+      if (rank) {
         setWorldRank(rank);
-        setEnteredTop10(true);
-        setIsWorldRecord(rank === 1);
         recordRank(rank);
       }
-      if (finalScore > 0) recordScore(finalScore);
+      const runIsMyBest = finalScore > 0 && finalScore >= (standing?.best ?? top?.[idx]?.best_score ?? Infinity);
+      if (reason === "gameover" && idx >= 0 && runIsMyBest) {
+        setEnteredTop10(true);
+        setIsWorldRecord(rank === 1);
+      }
     })();
-    return () => { cancelled = true; };
+  };
+
+  useEffect(() => {
+    if (state === "gameover") finishRun("gameover");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state]);
 
@@ -531,10 +630,14 @@ export function Game() {
     let lastTrackedActiveIdx = -1;
     const currentQuestionRef = { current: null as string | null };
 
+    // Seconds per question: fixed for the daily challenge, else by level.
+    const questionTimeFor = (lvl: number) =>
+      modeRef.current === "daily" ? DAILY_TIME_PER_QUESTION : timePerQuestionForLevel(lvl);
+
     const fallSpeed = () => {
       // Time per question maps to how long a boat takes to sail from the
       // right edge to the player's resolve line.
-      const t = timePerQuestionForLevel(levelRef.current);
+      const t = questionTimeFor(levelRef.current);
       const dist = W * (SPAWN_X_FRAC - RESOLVE_X_FRAC);
       const base = dist / Math.max(1, t);
       return slowTimer > 0 ? base * 0.5 : base;
@@ -542,7 +645,7 @@ export function Game() {
 
     // Bonuses always fall straight DOWN across the whole play area.
     const bonusFallSpeed = () => {
-      const t = timePerQuestionForLevel(levelRef.current);
+      const t = questionTimeFor(levelRef.current);
       const base = (H + 240) / Math.max(1, t);
       return slowTimer > 0 ? base * 0.5 : base;
     };
@@ -590,10 +693,15 @@ export function Game() {
     };
 
     const buildLevel = (lvl: number) => {
-      const qs: GameQuestion[] = buildLevelQuestions(lvl, languageRef.current, usedIdsRef.current);
+      const daily = modeRef.current === "daily" ? dailyRunRef.current : null;
+      const qs: GameQuestion[] = daily
+        ? daily.questions
+        : buildLevelQuestions(lvl, languageRef.current, usedIdsRef.current);
       queue = qs.map((item) => ({
         x: W * SPAWN_X_FRAC,
         safe: item.safe as Lane,
+        id: item.id,
+        correctAnswer: item.answers[item.safe],
         question: item.prompt,
         answers: item.answers,
         resolved: false,
@@ -601,7 +709,7 @@ export function Game() {
         doorOutcome: [null, null, null],
       }));
       activeIdx = 0;
-      questionTimer = timePerQuestionForLevel(lvl);
+      questionTimer = questionTimeFor(lvl);
       bonusSchedule = buildBonusSchedule(queue.length);
       lastBonusSpawnIdx = -1;
       currentQuestionRef.current = null;
@@ -1571,6 +1679,9 @@ export function Game() {
       prevLevel = lvl; themeBlend = 1;
       runTimeRef.current = 0; setRunTime(0);
       usedIdsRef.current = new Set();
+      runLogRef.current = [];
+      runBestStreakRef.current = 0;
+      setMistake(null);
       buildLevel(lvl);
     };
 
@@ -1593,11 +1704,7 @@ export function Game() {
       spawnImpact(sxImpact, syImpact);
       streakRef.current = 0; setStreak(0);
       if (nh <= 0) {
-        if (!devModeRef.current && scoreRef.current > bestRef.current) {
-          bestRef.current = scoreRef.current;
-          setBestScore(scoreRef.current);
-          try { localStorage.setItem("dunewalker_best", String(scoreRef.current)); } catch { /* ignore */ }
-        }
+        saveLocalBest();
         stateRef.current = "gameover"; setState("gameover");
       }
     }
@@ -1608,12 +1715,13 @@ export function Game() {
       setProgress(newProg);
       activeIdx += 1;
       if (activeIdx >= queue.length) {
-        // Level complete
-        if (!devModeRef.current && scoreRef.current > bestRef.current) {
-          bestRef.current = scoreRef.current;
-          setBestScore(scoreRef.current);
-          try { localStorage.setItem("dunewalker_best", String(scoreRef.current)); } catch { /* ignore */ }
+        if (modeRef.current === "daily") {
+          // The daily challenge ends after its 10 questions.
+          if (stateRef.current === "playing") { stateRef.current = "gameover"; setState("gameover"); }
+          return;
         }
+        // Level complete
+        saveLocalBest();
         prevLevel = levelRef.current;
         const nextLvl = levelRef.current + 1;
         levelRef.current = nextLvl;
@@ -1626,7 +1734,7 @@ export function Game() {
         return;
       }
       // Reset timer + hint for the next decision
-      questionTimer = timePerQuestionForLevel(levelRef.current);
+      questionTimer = questionTimeFor(levelRef.current);
       hintActive = null;
       setHintLane(null);
     };
@@ -1730,6 +1838,7 @@ export function Game() {
             webLane = null;
             const lane = player.lane;
             const correct = lane === d.safe;
+            runLogRef.current.push({ id: d.id, prompt: d.question, correctAnswer: d.correctAnswer, ok: correct });
             d.doorOutcome[lane] = correct ? "open" : "broken";
             // Other lanes: keep falling visually -> just mark them broken for animation off-screen later
             if (correct) {
@@ -1747,6 +1856,7 @@ export function Game() {
               const prevMult = multiplierForStreak(streakRef.current);
               const newStreak = streakRef.current + 1;
               streakRef.current = newStreak; setStreak(newStreak);
+              if (newStreak > runBestStreakRef.current) runBestStreakRef.current = newStreak;
               const newMult = multiplierForStreak(newStreak);
               scoreRef.current += 10 * newMult; setScore(scoreRef.current);
               correctTotalRef.current += 1; setCorrectTotal(correctTotalRef.current);
@@ -1767,6 +1877,8 @@ export function Game() {
               }
             } else {
               sfx.playWrong();
+              // Learn from mistakes: non-blocking banner, the game keeps going.
+              setMistake({ key: performance.now(), id: d.id, correctAnswer: d.correctAnswer });
               damage(player.x, player.y);
             }
             onDecisionResolvedAdvance();
@@ -1784,7 +1896,7 @@ export function Game() {
 
         // Spawn at most ONE bonus per question, only if scheduled for this
         // index, and only AFTER T/2 of the answers' travel time has passed.
-        const halfTravel = timePerQuestionForLevel(levelRef.current) / 2;
+        const halfTravel = questionTimeFor(levelRef.current) / 2;
         if (
           activeIdx !== lastBonusSpawnIdx &&
           (bonusSchedule[activeIdx] ?? 0) > 0 &&
@@ -2093,29 +2205,64 @@ export function Game() {
     };
   }, []);
 
-  const startGame = () => {
-    if (!playerName) { setShowNamePrompt(true); return; }
-    if (devMode) { setShowLevelSelect(true); return; }
+  // Starts a run. The canvas loop reads modeRef to pick the questions.
+  const launchRun = (runMode: RunMode, startLevel = 1) => {
+    runTokenRef.current += 1;
+    runFinishedRef.current = false;
+    modeRef.current = runMode;
+    setMode(runMode);
+    setDailyOutcome(null);
+    setRunStats(null);
+    void loadBibleRefs();
     const c = canvasRef.current as unknown as { __reset?: (startLevel?: number) => void } | null;
-    c?.__reset?.();
+    c?.__reset?.(startLevel);
     setState("playing");
     stateRef.current = "playing";
     runDiffMaskRef.current = 0;
+    music.playLevel(startLevel);
+  };
+
+  const startGame = () => {
+    if (devMode) { setShowLevelSelect(true); return; }
+    launchRun("normal");
     recordGamePlayed();
     recordDayPlayed();
     recordLevel(1);
-    music.playLevel(1);
   };
 
   const startGameAtLevel = (lvl: number) => {
     setShowLevelSelect(false);
-    const c = canvasRef.current as unknown as { __reset?: (startLevel?: number) => void } | null;
-    c?.__reset?.(lvl);
-    setState("playing");
-    stateRef.current = "playing";
-    runDiffMaskRef.current = 0;
     // dev runs intentionally don't bump stats — left untouched
-    music.playLevel(lvl);
+    launchRun("normal", lvl);
+  };
+
+  // Daily challenge: the same 10 questions for everyone on a UTC day.
+  const startDaily = async () => {
+    if (dailyLoadingRef.current) return;
+    dailyLoadingRef.current = true;
+    try {
+      const date = utcDateKey();
+      const questions = await buildDailyQuestions(date, language);
+      dailyRunRef.current = { date, questions };
+      launchRun("daily");
+      if (!devModeRef.current) {
+        recordGamePlayed();
+        recordDayPlayed();
+      }
+    } finally {
+      dailyLoadingRef.current = false;
+    }
+  };
+
+  const openLeaderboard = async () => {
+    // The name is first needed here; skipping still opens the board.
+    if (!getPlayerName()) await askName();
+    setShowLeaderboard(true);
+    setTopTen(null); // clear stale state before refetch
+    setMyStanding(null);
+    const [tops, standing] = await Promise.all([fetchTop10(), fetchMyStanding()]);
+    setTopTen(tops); // full replacement, never merged
+    setMyStanding(standing);
   };
 
   const toggleDevMode = () => {
@@ -2130,10 +2277,18 @@ export function Game() {
     if (trimmed.length < NAME_MIN || trimmed.length > NAME_MAX) return;
     const saved = savePlayerName(trimmed);
     setPlayerNameState(saved);
-    setShowNamePrompt(false);
+    setNameMode(null);
     setShowSettings(false);
-    // Name is stored locally; the next score submission will refresh the
-    // player_name on this device's leaderboard row.
+    // Refresh player_name on this device's leaderboard row, if it has one.
+    void syncPlayerName();
+    nameResolverRef.current?.(saved);
+    nameResolverRef.current = null;
+  };
+
+  const handleSkipName = () => {
+    setNameMode(null);
+    nameResolverRef.current?.(null);
+    nameResolverRef.current = null;
   };
 
   const t = getT(language);
@@ -2229,11 +2384,18 @@ export function Game() {
             </div>
             <div className="flex shrink-0 flex-col items-end gap-1.5">
               <div className="flex items-center gap-1.5">
-                <div className="rounded-full bg-black/45 px-2.5 py-0.5 text-[10px] font-medium tracking-widest text-amber-100 backdrop-blur">
-                  <span className="text-amber-200/70">{t("level")} </span>
-                  <span className="text-amber-50 tabular-nums">{level}</span>
-                  {level >= 11 && <span className="ml-1 text-amber-300/80">∞</span>}
-                </div>
+                {mode === "daily" ? (
+                  <div className="rounded-full bg-black/45 px-2.5 py-0.5 text-[10px] font-medium tracking-widest text-amber-100 backdrop-blur">
+                    <span className="text-amber-200/70">{fmt(t("dailyNumber"), { n: dailyNumber(dailyRunRef.current?.date ?? utcDateKey()) })} </span>
+                    <span className="text-amber-50 tabular-nums">{Math.min(progress, DAILY_QUESTION_COUNT)}/{DAILY_QUESTION_COUNT}</span>
+                  </div>
+                ) : (
+                  <div className="rounded-full bg-black/45 px-2.5 py-0.5 text-[10px] font-medium tracking-widest text-amber-100 backdrop-blur">
+                    <span className="text-amber-200/70">{t("level")} </span>
+                    <span className="text-amber-50 tabular-nums">{level}</span>
+                    {level >= 11 && <span className="ml-1 text-amber-300/80">∞</span>}
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={() => setShowExitConfirm(true)}
@@ -2280,11 +2442,9 @@ export function Game() {
                     type="button"
                     onClick={() => {
                       setShowExitConfirm(false);
-                      if (!devModeRef.current && scoreRef.current > bestRef.current) {
-                        bestRef.current = scoreRef.current;
-                        setBestScore(scoreRef.current);
-                        try { localStorage.setItem("dunewalker_best", String(scoreRef.current)); } catch { /* ignore */ }
-                      }
+                      // Quitting still submits the score and records the
+                      // personal best and the avatar stats.
+                      finishRun("quit");
                       stateRef.current = "start"; setState("start");
                     }}
                     className="rounded-full bg-amber-300/30 px-5 py-1.5 text-xs font-medium tracking-[0.3em] text-amber-50 ring-1 ring-amber-200/50 transition hover:bg-amber-300/40"
@@ -2304,6 +2464,8 @@ export function Game() {
           )}
 
           {/* Answers are encoded into the falling objects only — no UI buttons. */}
+
+          <MistakeBanner mistake={mistake} lang={language} t={t} onDone={() => setMistake(null)} />
 
           {multiplierToast !== null && (
             <div className="pointer-events-none absolute left-1/2 top-1/2 z-30 -translate-x-1/2 -translate-y-1/2 animate-fade-in">
@@ -2346,22 +2508,41 @@ export function Game() {
           >
             {t("begin")}
           </button>
+          <button
+            type="button"
+            onClick={startDaily}
+            className="mt-4 flex items-center gap-2 rounded-full border border-amber-200/50 bg-black/35 px-6 py-2 text-[11px] font-medium tracking-[0.25em] text-amber-50 backdrop-blur transition hover:border-amber-200/80 active:scale-95"
+          >
+            <span>{t("dailyChallenge")}</span>
+            {dailyStatus?.todayMarks && <span aria-hidden className="text-emerald-200">✓</span>}
+            {dailyStatus && dailyStatus.streak > 0 && (
+              <span className="rounded-full bg-amber-300/20 px-2 py-0.5 tracking-normal" title={daysLabel(dailyStatus.streak, t)}>
+                🔥 {dailyStatus.streak}
+              </span>
+            )}
+          </button>
           <MainMenuGroups
             t={t}
             equippedAvatar={equippedAvatar}
             onAvatars={() => setShowAvatars(true)}
-            onLeaderboard={async () => {
-              setShowLeaderboard(true);
-              setTopTen(null); // clear stale state before refetch
-              const tops = await fetchTop10();
-              setTopTen(tops); // full replacement, never merged
-            }}
+            onLeaderboard={openLeaderboard}
             onMoreGames={() => setShowMoreGames(true)}
           />
         </Overlay>
       )}
 
-      {state === "gameover" && (
+      {state === "gameover" && mode === "daily" && dailyOutcome && runStats && (
+        <DailyResult
+          outcome={dailyOutcome}
+          stats={runStats}
+          lang={language}
+          t={t}
+          onPlayAgain={startDaily}
+          onMenu={() => { setState("start"); stateRef.current = "start"; }}
+        />
+      )}
+
+      {state === "gameover" && mode === "normal" && (
         <Overlay scrollable>
           <p className="text-xs uppercase tracking-[0.4em] text-rose-200/80">{t("windTookYou")}</p>
           <h1 className="mt-3 text-4xl font-light tracking-[0.2em] text-amber-50">{t("fallen")}</h1>
@@ -2388,6 +2569,7 @@ export function Game() {
             <Stat label={t("best")} value={bestScore} />
             <Stat label={t("worldRank")} value={worldRank ?? 0} prefix="#" />
           </div>
+          {runStats && <RunSummary stats={runStats} lang={language} t={t} />}
           <div className="mt-6 flex items-center gap-3">
             <button
               onClick={startGame}
@@ -2402,7 +2584,7 @@ export function Game() {
               {t("mainMenu")}
             </button>
           </div>
-          <LeaderboardList entries={topTen} t={t} selfAvatar={equippedAvatar} />
+          <LeaderboardList entries={topTen} t={t} selfAvatar={equippedAvatar} standing={myStanding} />
           <button
             onClick={() => setShowMoreGames(true)}
             className="mt-4 rounded-full border border-amber-200/30 bg-black/30 px-5 py-2 text-[10px] tracking-[0.25em] text-amber-100/80 backdrop-blur hover:border-amber-200/60 hover:text-amber-50"
@@ -2423,11 +2605,13 @@ export function Game() {
         />
       )}
 
-      {!showLangPrompt && showNamePrompt && (
+      {!showLangPrompt && nameMode && (
         <NamePromptOverlay
           initial={playerName ?? ""}
           onSave={handleSaveName}
-          onCancel={playerName ? () => setShowNamePrompt(false) : undefined}
+          onCancel={nameMode === "settings" ? () => setNameMode(null) : undefined}
+          onSkip={nameMode === "deferred" ? handleSkipName : undefined}
+          hint={nameMode === "deferred" ? t("nameOnLeaderboard") : undefined}
           t={t}
         />
       )}
@@ -2437,21 +2621,11 @@ export function Game() {
           name={playerName ?? ""}
           language={language}
           onChangeLanguage={setLanguage}
-          onChangeName={() => { setShowSettings(false); setShowNamePrompt(true); }}
+          onChangeName={() => { setShowSettings(false); setNameMode("settings"); }}
           onClose={() => setShowSettings(false)}
           devMode={devMode}
           onToggleDevMode={toggleDevMode}
-          onResetAll={() => {
-            const ok = typeof window !== "undefined"
-              ? window.confirm("Reset ALL data? This will clear name, progress, avatars, and settings.")
-              : true;
-            if (!ok) return;
-            try {
-              localStorage.clear();
-              sessionStorage.clear();
-            } catch { /* ignore */ }
-            try { window.location.reload(); } catch { /* ignore */ }
-          }}
+          onResetAll={() => setShowResetConfirm(true)}
           musicOn={musicOn}
           onToggleMusic={toggleMusic}
           musicVol={musicVol}
@@ -2464,10 +2638,28 @@ export function Game() {
         />
       )}
 
+      {showResetConfirm && (
+        <ConfirmDialog
+          message={t("resetConfirm")}
+          confirmLabel={t("resetAllData")}
+          cancelLabel={t("cancel")}
+          danger
+          dir={isRtl(language) ? "rtl" : "ltr"}
+          onCancel={() => setShowResetConfirm(false)}
+          onConfirm={() => {
+            try {
+              localStorage.clear();
+              sessionStorage.clear();
+            } catch { /* ignore */ }
+            try { window.location.reload(); } catch { /* ignore */ }
+          }}
+        />
+      )}
+
       {showLevelSelect && (
         <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-black/70 backdrop-blur-md animate-fade-in px-4">
-          <h2 className="text-xl font-light tracking-[0.25em] text-amber-50">Select Starting Level</h2>
-          <p className="mt-1 text-[10px] tracking-[0.3em] text-amber-200/70">DEV MODE · testing only</p>
+          <h2 className="text-xl font-light tracking-[0.25em] text-amber-50">{t("selectStartLevel")}</h2>
+          <p className="mt-1 text-[10px] tracking-[0.3em] text-amber-200/70">{t("devModeTesting")}</p>
           <div className="mt-6 grid grid-cols-5 gap-2 max-w-[420px]">
             {Array.from({ length: 10 }, (_, i) => i + 1).map((lvl) => (
               <button
@@ -2482,7 +2674,7 @@ export function Game() {
               onClick={() => startGameAtLevel(11)}
               className="col-span-5 mt-1 rounded-xl border border-amber-200/40 bg-amber-200/10 px-3 py-2 text-xs tracking-[0.3em] text-amber-50 backdrop-blur transition hover:bg-amber-200/20"
             >
-              Level 11+ (Endless)
+              {fmt(t("levelEndless"), { n: 11 })}
             </button>
           </div>
           <button
@@ -2498,7 +2690,7 @@ export function Game() {
         <Overlay scrollable>
           <h2 className="text-2xl font-light tracking-[0.25em] text-amber-50">{t("leaderboard")}</h2>
           <p className="mt-1 text-[10px] tracking-[0.3em] text-amber-200/70">{t("top10Worldwide")}</p>
-          <LeaderboardList entries={topTen} t={t} selfAvatar={equippedAvatar} />
+          <LeaderboardList entries={topTen} t={t} selfAvatar={equippedAvatar} standing={myStanding} />
           <button
             onClick={() => setShowLeaderboard(false)}
             className="mt-6 rounded-full border border-amber-200/40 bg-black/30 px-6 py-2 text-xs tracking-[0.25em] text-amber-100/90 backdrop-blur hover:border-amber-200/70 hover:text-amber-50"
@@ -2594,10 +2786,13 @@ function LeaderboardList({
   entries,
   t,
   selfAvatar,
+  standing,
 }: {
   entries: LeaderboardEntry[] | null;
   t: (key: UIKey) => string;
   selfAvatar?: AvatarId;
+  /** The player's own rank and best, shown when they are outside the list. */
+  standing?: Standing | null;
 }) {
   const myId = typeof window !== "undefined" ? getPlayerId() : "";
   if (entries === null) {
@@ -2642,6 +2837,19 @@ function LeaderboardList({
           );
         })}
       </ol>
+      {standing && !combined.some((e) => e.player_id === myId) && (
+        <div className="mt-1 border-t border-amber-200/15 pt-1">
+          <div className="px-3 text-[9px] tracking-[0.3em] text-amber-200/60">{t("yourRank")}</div>
+          <div className="flex items-center justify-between rounded-lg bg-amber-200/25 px-3 py-1.5 text-sm tracking-wide text-amber-50 ring-1 ring-amber-200/60">
+            <span className="w-10 tabular-nums text-amber-200/80">#{standing.rank}</span>
+            <span className="flex flex-1 items-center gap-1.5 truncate px-2">
+              {selfAvatar && <AvatarIcon id={selfAvatar} size={16} />}
+              <span className="truncate">{standing.name}</span>
+            </span>
+            <span className="tabular-nums text-amber-50">{standing.best}</span>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -2720,11 +2928,16 @@ function NamePromptOverlay({
   initial,
   onSave,
   onCancel,
+  onSkip,
+  hint,
   t,
 }: {
   initial: string;
   onSave: (name: string) => void;
   onCancel?: () => void;
+  /** Continue without a name (shown as "Player"); asked again next time. */
+  onSkip?: () => void;
+  hint?: string;
   t: (key: UIKey) => string;
 }) {
   const [val, setVal] = useState(initial);
@@ -2738,6 +2951,7 @@ function NamePromptOverlay({
       <p className="mt-2 text-[10px] tracking-[0.3em] text-amber-200/70">
         {NAME_MIN}–{NAME_MAX} {t("charactersRange")}
       </p>
+      {hint && <p className="mt-2 max-w-xs text-center text-xs text-amber-100/70">{hint}</p>}
       <input
         autoFocus
         value={val}
@@ -2767,6 +2981,14 @@ function NamePromptOverlay({
             className="rounded-full border border-amber-200/40 bg-black/30 px-5 py-2.5 text-xs tracking-[0.25em] text-amber-100/90 hover:border-amber-200/70 hover:text-amber-50"
           >
             {t("cancel")}
+          </button>
+        )}
+        {onSkip && (
+          <button
+            onClick={onSkip}
+            className="rounded-full border border-amber-200/40 bg-black/30 px-5 py-2.5 text-xs tracking-[0.25em] text-amber-100/90 hover:border-amber-200/70 hover:text-amber-50"
+          >
+            {t("skip")}
           </button>
         )}
       </div>
@@ -2815,8 +3037,12 @@ function AudioRow({
   onToggle,
   value,
   onChange,
+  onLabel,
+  offLabel,
 }: {
   label: string;
+  onLabel: string;
+  offLabel: string;
   on: boolean;
   onToggle: () => void;
   value: number;
@@ -2827,7 +3053,7 @@ function AudioRow({
       <button type="button" onClick={onToggle} className="flex w-full items-center justify-between gap-3 text-left">
         <div>
           <div className="text-[10px] tracking-[0.3em] text-amber-200/70">{label}</div>
-          <div className="mt-1 text-base text-amber-50">{on ? "ON" : "OFF"}</div>
+          <div className="mt-1 text-base text-amber-50">{on ? onLabel : offLabel}</div>
         </div>
         <span
           className={"relative inline-flex h-5 w-9 items-center rounded-full transition " + (on ? "bg-amber-300/70" : "bg-white/15")}
@@ -2942,6 +3168,8 @@ function SettingsOverlay({
       <div className="mt-3 w-[280px] max-w-[88vw] rounded-2xl border border-amber-200/25 bg-black/45 p-4 backdrop-blur">
         <AudioRow
           label={t("music")}
+          onLabel={t("on")}
+          offLabel={t("off")}
           on={musicOn}
           onToggle={onToggleMusic}
           value={musicVol}
@@ -2949,7 +3177,9 @@ function SettingsOverlay({
         />
         <div className="my-3 h-px bg-amber-200/15" />
         <AudioRow
-          label="SOUNDS"
+          label={t("sounds")}
+          onLabel={t("on")}
+          offLabel={t("off")}
           on={soundsOn}
           onToggle={onToggleSounds}
           value={soundsVol}
@@ -2971,8 +3201,8 @@ function SettingsOverlay({
         >
           <div>
             <div className="text-[10px] tracking-[0.3em] text-amber-200/60">DEV</div>
-            <div className="mt-0.5 text-xs text-amber-100/80">Game Dev Mode</div>
-            <div className="mt-0.5 text-[9px] tracking-wide text-amber-100/40">Testing only · no leaderboard</div>
+            <div className="mt-0.5 text-xs text-amber-100/80">{t("devModeLabel")}</div>
+            <div className="mt-0.5 text-[9px] tracking-wide text-amber-100/40">{t("devModeHint")}</div>
           </div>
           <span
             className={
@@ -2995,7 +3225,7 @@ function SettingsOverlay({
             onClick={onResetAll}
             className="mt-3 w-full rounded-full border border-red-400/50 bg-red-500/10 px-4 py-2 text-[10px] tracking-[0.3em] text-red-200 hover:border-red-300 hover:bg-red-500/20 hover:text-red-100"
           >
-            RESET ALL DATA
+            {t("resetAllData")}
           </button>
         )}
       </div>

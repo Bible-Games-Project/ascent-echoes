@@ -26,7 +26,7 @@ export function AvatarsOverlay({ equipped, onEquip, onClose, title, lang, t }: P
   const [selected, setSelected] = useState<AvatarId>(equipped);
   const selectedDef = AVATARS.find((a) => a.id === selected)!;
   const selectedUnlocked = isUnlocked(selectedDef, stats);
-  const selectedProg = progressFor(selectedDef, stats);
+  const selectedProg = progressFor(selectedDef, stats, t);
 
   const handleEquip = () => {
     if (!selectedUnlocked) return;

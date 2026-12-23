@@ -1,9 +1,10 @@
 import type { Language } from "./questionBank";
+import { EXTRA_STRINGS, type ExtraKey } from "./i18nExtra";
 
 // Predefined UI translations for all 12 supported languages.
 // NOTE: This only translates UI text. Question/answer content comes from the
 // question database and is intentionally NOT translated here.
-export type UIKey =
+type BaseKey =
   | "tagline"
   | "begin"
   | "leaderboard"
@@ -50,7 +51,9 @@ export type UIKey =
   | "locked"
   | "bestRank";
 
-type Dict = Record<UIKey, string>;
+export type UIKey = BaseKey | ExtraKey;
+
+type Dict = Record<BaseKey, string>;
 type PartialDict = Partial<Dict>;
 
 const en: Dict = {
@@ -635,5 +638,22 @@ const DICTS: Record<Language, PartialDict> = {
 
 export function getT(lang: Language): (key: UIKey) => string {
   const d = DICTS[lang] ?? en;
-  return (key) => d[key] ?? en[key] ?? key;
+  return (key) => {
+    if (key in EXTRA_STRINGS) {
+      const row = EXTRA_STRINGS[key as ExtraKey] as Record<Language, string>;
+      return row[lang] ?? row.en;
+    }
+    const k = key as BaseKey;
+    return d[k] ?? en[k] ?? key;
+  };
+}
+
+/** Fills "{name}" placeholders, e.g. fmt(t("dailyNumber"), { n: 12 }). */
+export function fmt(text: string, vars: Record<string, string | number>): string {
+  return text.replace(/\{(\w+)\}/g, (m, k: string) => (k in vars ? String(vars[k]) : m));
+}
+
+/** "1 day" / "5 days" in the given translation. */
+export function daysLabel(n: number, t: (key: UIKey) => string): string {
+  return n === 1 ? t("oneDay") : fmt(t("nDays"), { n });
 }
