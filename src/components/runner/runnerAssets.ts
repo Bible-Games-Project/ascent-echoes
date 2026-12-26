@@ -1,75 +1,70 @@
-// Runner prototype art. Unlike the game's CDN ".asset.json" pointers these
-// are small webp files bundled by Vite, so they need no assetUrl() rewrite.
-import davidUrl from "@/assets/runner/david.webp";
-import roadUrl from "@/assets/runner/road.webp";
-import sandUrl from "@/assets/runner/sand.webp";
-import farUrl from "@/assets/runner/far.webp";
-import midUrl from "@/assets/runner/mid.webp";
-import cloudsUrl from "@/assets/runner/clouds.webp";
-import rockUrl from "@/assets/runner/rock.webp";
-import beamUrl from "@/assets/runner/beam.webp";
-import cartUrl from "@/assets/runner/cart.webp";
-import gateUrl from "@/assets/runner/gate.webp";
-import bannerUrl from "@/assets/runner/banner.webp";
-import mannaUrl from "@/assets/runner/manna.webp";
-import palmUrl from "@/assets/runner/palm.webp";
-import obeliskUrl from "@/assets/runner/obelisk.webp";
-import columnUrl from "@/assets/runner/column.webp";
-import sphinxUrl from "@/assets/runner/sphinx.webp";
-import shrubUrl from "@/assets/runner/shrub.webp";
-import jarsUrl from "@/assets/runner/jars.webp";
+// Art of the pastoral David map: one pixel-art atlas (1 atlas px = 1 game px),
+// two small DOM icons and the bundled pixel font.
 
-const URLS = {
-  david: davidUrl,
-  road: roadUrl,
-  sand: sandUrl,
-  far: farUrl,
-  mid: midUrl,
-  clouds: cloudsUrl,
-  rock: rockUrl,
-  beam: beamUrl,
-  cart: cartUrl,
-  gate: gateUrl,
-  banner: bannerUrl,
-  manna: mannaUrl,
-  palm: palmUrl,
-  obelisk: obeliskUrl,
-  column: columnUrl,
-  sphinx: sphinxUrl,
-  shrub: shrubUrl,
-  jars: jarsUrl,
-};
+import atlasUrl from "@/assets/runner/pasture/atlas.png";
+import portraitUrl from "@/assets/runner/pasture/portrait.png";
+import mannaUrl from "@/assets/runner/pasture/manna.png";
+import latin500 from "@/assets/fonts/pixelify/pixelify-sans-latin-500-normal.woff2";
+import latin700 from "@/assets/fonts/pixelify/pixelify-sans-latin-700-normal.woff2";
+import latinExt500 from "@/assets/fonts/pixelify/pixelify-sans-latin-ext-500-normal.woff2";
+import latinExt700 from "@/assets/fonts/pixelify/pixelify-sans-latin-ext-700-normal.woff2";
+import cyrillic500 from "@/assets/fonts/pixelify/pixelify-sans-cyrillic-500-normal.woff2";
+import cyrillic700 from "@/assets/fonts/pixelify/pixelify-sans-cyrillic-700-normal.woff2";
 
-export type RunnerImages = Record<keyof typeof URLS, HTMLImageElement>;
-
-/** A frame of the David atlas: source rect plus the anchor (between the feet). */
-export interface AtlasFrame {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  ax: number;
-  ay: number;
-}
+export const MANNA_ICON_URL = mannaUrl;
+export const PORTRAIT_URL = portraitUrl;
 
 /**
- * Frames of david.webp. 0-5: run cycle (the stride's bob is baked in, all six
- * share one baseline); 6: jump take-off; 7: jump tuck; 8: slide; 9: hit.
+ * Pixelify Sans (SIL OFL, see src/assets/fonts/pixelify/OFL.txt) covers Latin
+ * and Cyrillic. Japanese, Korean, Arabic and any missing glyph fall back to
+ * readable system fonts through the rest of the stack.
  */
-export const DAVID_FRAMES: readonly AtlasFrame[] = [
-  { x: 4, y: 4, w: 179, h: 397, ax: 90, ay: 395 },
-  { x: 187, y: 4, w: 165, h: 397, ax: 83, ay: 395 },
-  { x: 356, y: 4, w: 169, h: 397, ax: 85, ay: 395 },
-  { x: 529, y: 4, w: 162, h: 397, ax: 81, ay: 395 },
-  { x: 695, y: 4, w: 157, h: 397, ax: 79, ay: 395 },
-  { x: 856, y: 4, w: 165, h: 397, ax: 83, ay: 395 },
-  { x: 1025, y: 4, w: 180, h: 516, ax: 90, ay: 513 },
-  { x: 1209, y: 4, w: 301, h: 289, ax: 151, ay: 286 },
-  { x: 1514, y: 4, w: 279, h: 239, ax: 140, ay: 236 },
-  { x: 1797, y: 4, w: 262, h: 422, ax: 131, ay: 419 },
-];
-/** Height in atlas pixels of David standing in the run frames. */
-export const DAVID_REF_H = 385;
+export const PIXEL_FONT_FAMILY = "Runner Pixel";
+export const PIXEL_FONT_STACK = `"${PIXEL_FONT_FAMILY}", "Noto Sans", "Segoe UI", system-ui, -apple-system, "Hiragino Sans", "Apple SD Gothic Neo", "Noto Sans CJK JP", "Noto Sans Arabic", sans-serif`;
+
+const LATIN =
+  "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD";
+const LATIN_EXT =
+  "U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF";
+const CYRILLIC = "U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116";
+
+let fontPromise: Promise<void> | null = null;
+
+/** Registers the pixel font once (FontFace API, so canvas text can use it too). */
+export function loadPixelFont(): Promise<void> {
+  if (fontPromise) return fontPromise;
+  fontPromise = (async () => {
+    if (typeof document === "undefined" || typeof FontFace === "undefined") return;
+    const faces: [string, string, string][] = [
+      [latin500, "500", LATIN],
+      [latin700, "700", LATIN],
+      [latinExt500, "500", LATIN_EXT],
+      [latinExt700, "700", LATIN_EXT],
+      [cyrillic500, "500", CYRILLIC],
+      [cyrillic700, "700", CYRILLIC],
+    ];
+    await Promise.all(
+      faces.map(async ([url, weight, range]) => {
+        try {
+          const f = new FontFace(PIXEL_FONT_FAMILY, `url(${url}) format("woff2")`, {
+            weight,
+            unicodeRange: range,
+            display: "swap",
+          });
+          document.fonts.add(f);
+          await f.load();
+        } catch {
+          /* the system fallback stays readable */
+        }
+      }),
+    );
+  })();
+  return fontPromise;
+}
+
+export interface RunnerImages {
+  atlas: HTMLImageElement;
+}
 
 let cache: Promise<RunnerImages> | null = null;
 
@@ -78,28 +73,20 @@ function loadImage(src: string): Promise<HTMLImageElement> {
     const img = new Image();
     img.decoding = "async";
     img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error(`Could not load ${src}`));
+    img.onerror = () => reject(new Error(`Failed to load ${src}`));
     img.src = src;
   });
 }
 
-/** Loads (once) and decodes every runner image. */
+/** Loads the atlas and the font (cached; a failure can be retried). */
 export function loadRunnerImages(): Promise<RunnerImages> {
   if (!cache) {
-    const keys = Object.keys(URLS) as (keyof typeof URLS)[];
-    cache = Promise.all(keys.map((k) => loadImage(URLS[k])))
-      .then((imgs) => {
-        const out = {} as RunnerImages;
-        keys.forEach((k, i) => (out[k] = imgs[i]));
-        return out;
-      })
+    cache = Promise.all([loadImage(atlasUrl), loadPixelFont()])
+      .then(([atlas]) => ({ atlas }))
       .catch((err) => {
-        cache = null; // allow a retry
+        cache = null;
         throw err;
       });
   }
   return cache;
 }
-
-/** URL of the manna art, for the HUD icon. */
-export const MANNA_ICON_URL = mannaUrl;

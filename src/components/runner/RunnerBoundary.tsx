@@ -3,12 +3,28 @@ import { Component, lazy, type ReactNode } from "react";
 const RELOAD_FLAG = "btr_runner_reload_at";
 
 /**
+ * Which runner map to load. The pastoral David map is the default; the
+ * original Exodus road prototype is kept intact as the hidden "egypt" map and
+ * is only reachable with `?map=egypt` in the URL.
+ */
+function wantsEgypt(): boolean {
+  try {
+    return new URLSearchParams(window.location.search).get("map") === "egypt";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Lazy-loads the runner. If its chunk fails to load (typically a stale page
  * after a new deploy removed the old hashed files), reload the page once
  * instead of leaving the player on a blank screen.
  */
 export const LazyRunnerGame = lazy(() =>
-  import("@/components/runner/RunnerGame")
+  (wantsEgypt()
+    ? import("@/components/runner/egypt/RunnerGame")
+    : import("@/components/runner/RunnerGame")
+  )
     .then((m) => ({ default: m.RunnerGame }))
     .catch((err: unknown) => {
       try {

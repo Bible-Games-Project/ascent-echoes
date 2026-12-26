@@ -8,7 +8,7 @@ import { summarizeRun, type RunStats } from "@/components/game/runLog";
 import { music } from "@/lib/music";
 import { sfx } from "@/lib/sfx";
 import { RunnerEngine, type RunnerHud, type RunnerResult } from "./engine";
-import { loadRunnerImages, MANNA_ICON_URL } from "./runnerAssets";
+import { loadRunnerImages, MANNA_ICON_URL, PIXEL_FONT_STACK, PORTRAIT_URL } from "./runnerAssets";
 import { getRunnerT } from "./runnerStrings";
 
 // Prototype scores stay on the device (never sent to the leaderboard).
@@ -26,30 +26,40 @@ const EMPTY_HUD: RunnerHud = {
   lane: 1,
 };
 
-const SERIF = '"Cormorant Garamond", "Noto Serif", Georgia, serif';
 const SAFE_TOP = "max(10px, env(safe-area-inset-top))";
 const SAFE_BOTTOM = "max(16px, env(safe-area-inset-bottom))";
 
-// Small keyframe set for the overlays (honours reduced motion).
+// Pixel palette of the pastoral map.
+const INK = "#3a1f08";
+const OUTLINE = "#4b271e";
+const CREAM = "#f8f3e7";
+const CREAM_SHADE = "#e2cca8";
+const GREEN = "#46a83a";
+const GREEN_DARK = "#2d6b2a";
+const GREEN_LIGHT = "#86d46a";
+const RED = "#d94f2c";
+
+// Small keyframe set for the overlays (honours reduced motion). Steps keep
+// the motion chunky, like the pixel art.
 const STYLES = `
-@keyframes rg-shine { 0% { background-position: 160% 0; } 60%, 100% { background-position: -60% 0; } }
-@keyframes rg-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-5px); } }
-@keyframes rg-glow { 0%, 100% { box-shadow: 0 0 0 2px rgba(255,236,190,.35), 0 8px 28px rgba(255,170,60,.45); } 50% { box-shadow: 0 0 0 2px rgba(255,236,190,.6), 0 8px 44px rgba(255,190,80,.85); } }
-@keyframes rg-rise { from { opacity: 0; transform: translateY(14px) scale(.98); } to { opacity: 1; transform: none; } }
-@keyframes rg-pop { 0% { transform: scale(1); } 40% { transform: scale(1.45); } 100% { transform: scale(.85); } }
-@keyframes rg-ready { 0%, 100% { filter: drop-shadow(0 0 6px rgba(255,210,110,.7)); } 50% { filter: drop-shadow(0 0 16px rgba(255,220,130,1)); } }
-@keyframes rg-badge { 0% { transform: scale(.4) rotate(-20deg); opacity: 0; } 60% { transform: scale(1.2) rotate(6deg); opacity: 1; } 100% { transform: none; } }
-.rg-logo { background: linear-gradient(100deg, #f6d27a 0%, #fff4cf 18%, #e3a63c 36%, #f9dc8c 50%, #b8741f 70%, #f6d27a 100%); background-size: 220% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: rg-shine 5.5s ease-in-out infinite; }
-.rg-float { animation: rg-float 3.4s ease-in-out infinite; }
-.rg-cta { animation: rg-glow 2.2s ease-in-out infinite; transition: transform .15s ease; }
-.rg-cta:hover { transform: translateY(-1px) scale(1.03); }
-.rg-cta:active { transform: scale(.96); }
-.rg-rise { animation: rg-rise .45s cubic-bezier(.2,.8,.2,1) both; }
-.rg-pop { animation: rg-pop .4s ease-out both; }
-.rg-ready { animation: rg-ready 1.6s ease-in-out infinite; }
-.rg-badge { animation: rg-badge .45s cubic-bezier(.2,.8,.2,1.2) both; }
+@keyframes rp-bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-4px); } }
+@keyframes rp-rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+@keyframes rp-pop { 0% { transform: scale(1); } 40% { transform: scale(1.4); } 100% { transform: scale(1); } }
+@keyframes rp-badge { 0% { transform: scale(.4); opacity: 0; } 60% { transform: scale(1.2); opacity: 1; } 100% { transform: none; } }
+@keyframes rp-pulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.06); } }
+@keyframes rp-drop { from { opacity: 0; transform: translateY(-14px); } to { opacity: 1; transform: none; } }
+.rp-font { font-family: ${PIXEL_FONT_STACK}; -webkit-font-smoothing: none; }
+.rp-px { image-rendering: pixelated; image-rendering: crisp-edges; }
+.rp-bob { animation: rp-bob 1.6s steps(4) infinite; }
+.rp-rise { animation: rp-rise .35s steps(5) both; }
+.rp-pop { animation: rp-pop .35s steps(4) both; }
+.rp-badge { animation: rp-badge .35s steps(5) both; }
+.rp-pulse { animation: rp-pulse 1.2s steps(3) infinite; }
+.rp-drop { animation: rp-drop .25s steps(4) both; }
+.rp-btn { transition: transform .08s steps(2); }
+.rp-btn:active { transform: translateY(2px); }
 @media (prefers-reduced-motion: reduce) {
-  .rg-logo, .rg-float, .rg-cta, .rg-rise, .rg-pop, .rg-ready, .rg-badge { animation: none; }
+  .rp-bob, .rp-rise, .rp-pop, .rp-badge, .rp-pulse, .rp-drop { animation: none; }
 }
 `;
 
@@ -80,9 +90,9 @@ function useFrameSize() {
 }
 
 /**
- * Full-screen portrait runner (prototype). Rendered outside the old game's
- * rotated landscape stage. The canvas engine does the gameplay; this
- * component only draws the HUD, the question card and the overlays.
+ * Full-screen portrait runner on the pastoral David map. The canvas engine
+ * does the gameplay; this component draws the HUD, the question dialog and
+ * the overlays as crisp DOM in a pixel-art style.
  */
 export function RunnerGame({ lang, onExit }: { lang: Language; onExit: () => void }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -165,7 +175,8 @@ export function RunnerGame({ lang, onExit }: { lang: Language; onExit: () => voi
           },
         });
         // Dev-only handle so screenshot scripts can drive the engine.
-        if (import.meta.env.DEV) (window as unknown as { __runner?: unknown }).__runner = engineRef.current;
+        if (import.meta.env.DEV)
+          (window as unknown as { __runner?: unknown }).__runner = engineRef.current;
         setPhase("ready");
       })
       .catch(() => {
@@ -188,7 +199,10 @@ export function RunnerGame({ lang, onExit }: { lang: Language; onExit: () => voi
       const icon = mannaRef.current?.getBoundingClientRect();
       const cv = canvasRef.current?.getBoundingClientRect();
       if (icon && cv)
-        engineRef.current?.setMannaTarget(icon.left + icon.width / 2 - cv.left, icon.top + icon.height / 2 - cv.top);
+        engineRef.current?.setMannaTarget(
+          icon.left + icon.width / 2 - cv.left,
+          icon.top + icon.height / 2 - cv.top,
+        );
     };
     place();
     window.addEventListener("resize", place);
@@ -222,18 +236,18 @@ export function RunnerGame({ lang, onExit }: { lang: Language; onExit: () => voi
     if ((e.target as HTMLElement).closest("button")) sfx.playClick();
   };
 
-  const promptPx = Math.round(Math.max(18, Math.min(26, frame.w * 0.055)));
-  const answerPx = Math.round(Math.max(14, Math.min(19, frame.w * 0.04)));
+  const promptPx = Math.round(Math.max(18, Math.min(25, frame.w * 0.05)));
+  const answerPx = Math.round(Math.max(15, Math.min(19, frame.w * 0.04)));
   const slingSecs = Math.ceil((1 - hud.sling) * 15);
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black select-none"
+      className="rp-font fixed inset-0 z-50 flex items-center justify-center bg-[#2e1a12] select-none"
       onPointerDown={onRootPointerDown}
     >
       <style>{STYLES}</style>
       <div
-        className="relative overflow-hidden bg-[#f3d79f] touch-none"
+        className="relative overflow-hidden bg-[#b6c93c] touch-none"
         style={{ width: frame.w || "100%", height: frame.h || "100%" }}
       >
         <canvas
@@ -254,106 +268,104 @@ export function RunnerGame({ lang, onExit }: { lang: Language; onExit: () => voi
               }}
               dir="ltr"
             >
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  aria-label={rt("pause")}
+              <div className="flex items-center gap-2.5">
+                <RoundButton
+                  label={rt("pause")}
                   onClick={() => engineRef.current?.pause()}
-                  className="pointer-events-auto flex h-11 w-11 items-center justify-center rounded-full text-[#fff1cf] active:scale-95"
-                  style={plate(true)}
+                  size={44}
                 >
-                  <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden>
-                    <rect x="6" y="5" width="4" height="14" rx="1.2" fill="currentColor" />
-                    <rect x="14" y="5" width="4" height="14" rx="1.2" fill="currentColor" />
-                  </svg>
-                </button>
-                <div className="flex items-center gap-1 rounded-full px-2 py-1.5" style={plate(false)}>
-                  {[0, 1, 2].map((i) => (
-                    <Heart key={`${i}-${i < hud.lives}`} full={i < hud.lives} />
-                  ))}
+                  <PixelIcon icon="pause" scale={3} />
+                </RoundButton>
+                <div
+                  className="flex items-center gap-1.5 px-1.5 py-1"
+                  style={pixelBox(CREAM, OUTLINE, 3)}
+                >
+                  <PixelIcon icon={hud.lives > 0 ? "heart" : "heartEmpty"} scale={3} />
+                  <LifeBar lives={hud.lives} />
                 </div>
               </div>
-              <div className="flex flex-col items-end gap-1.5">
+              <div className="flex flex-col items-end gap-2">
                 <div
-                  className="rounded-2xl px-3.5 py-0.5 text-[26px] font-extrabold leading-tight tabular-nums text-[#fff4d6]"
-                  style={{ ...plate(false), textShadow: "0 2px 0 rgba(60,25,0,.6), 0 0 14px rgba(255,190,90,.35)" }}
+                  className="px-2.5 pb-0.5 pt-0 text-[26px] font-bold leading-tight tabular-nums"
+                  style={{ ...pixelBox(CREAM, OUTLINE, 3), color: INK }}
                 >
                   {hud.score.toLocaleString("en-US")}
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-2">
                   {hud.multiplier > 1 && <ComboBadge key={hud.multiplier} value={hud.multiplier} />}
                   <span
-                    className="flex items-center gap-1.5 rounded-full py-0.5 pe-2.5 ps-1 text-[15px] font-bold tabular-nums text-[#fff1cf]"
-                    style={plate(false)}
+                    className="flex items-center gap-1 py-0.5 pe-2 ps-1 text-[17px] font-bold leading-none tabular-nums"
+                    style={{ ...pixelBox(CREAM, OUTLINE, 3), color: INK }}
                   >
-                    <img ref={mannaRef} src={MANNA_ICON_URL} alt="" className="h-6 w-6 drop-shadow-[0_0_6px_rgba(255,210,110,.8)]" />
+                    <img ref={mannaRef} src={MANNA_ICON_URL} alt="" className="rp-px h-6 w-6" />
                     {hud.manna}
                   </span>
                 </div>
               </div>
             </div>
 
-            {/* Question card */}
+            {/* Question dialog */}
             {question && (
               <div
                 className="pointer-events-none absolute inset-x-0 z-10 flex justify-center px-3"
-                style={{ top: `calc(${SAFE_TOP} + 70px)` }}
+                style={{ top: `calc(${SAFE_TOP} + 72px)` }}
               >
                 <div
-                  className="relative w-full max-w-[560px] rounded-[18px] px-3.5 pb-3 pt-3 animate-in fade-in slide-in-from-top-3 duration-300"
-                  style={{
-                    background:
-                      "radial-gradient(120% 90% at 50% 0%, #fffaf0 0%, #f9ecc9 55%, #efd9a6 100%)",
-                    boxShadow:
-                      feedback === "ok"
-                        ? "0 0 0 2px #2f9e5b, 0 0 0 5px rgba(255,248,225,.75), 0 10px 30px rgba(40,90,30,.45)"
-                        : feedback === "wrong"
-                          ? "0 0 0 2px #c2412d, 0 0 0 5px rgba(255,248,225,.75), 0 10px 30px rgba(120,20,10,.45)"
-                          : "0 0 0 1.5px #9a6a2c, 0 0 0 4px rgba(255,244,214,.7), 0 0 0 5.5px rgba(120,76,30,.55), 0 12px 30px rgba(60,30,0,.4)",
-                    transition: "box-shadow .2s",
-                  }}
+                  className="rp-drop relative w-full max-w-[560px] px-3 pb-3 pt-2.5"
+                  style={pixelBox(
+                    CREAM,
+                    feedback === "ok" ? GREEN_DARK : feedback === "wrong" ? "#a8321f" : OUTLINE,
+                    4,
+                  )}
                 >
-                  <CardCorners />
-                  <p
-                    dir={rtl ? "rtl" : "ltr"}
-                    className="px-1 text-center leading-[1.15] text-[#3a1f08]"
-                    style={{ fontSize: promptPx, fontFamily: SERIF, fontWeight: 600 }}
-                  >
-                    {question.prompt}
-                  </p>
-                  <div className="mx-auto my-2 h-px w-2/3 bg-gradient-to-r from-transparent via-[#9a6a2c]/60 to-transparent" />
+                  <div className="flex items-start gap-2.5" dir={rtl ? "rtl" : "ltr"}>
+                    <Portrait />
+                    <p
+                      className="flex-1 self-center text-start leading-[1.18]"
+                      style={{ fontSize: promptPx, fontWeight: 700, color: INK }}
+                    >
+                      {question.prompt}
+                    </p>
+                  </div>
+                  <div
+                    className="my-2 h-[3px]"
+                    style={{
+                      background: `repeating-linear-gradient(90deg, ${CREAM_SHADE} 0 6px, transparent 6px 9px)`,
+                    }}
+                  />
                   {/* Answers in lane order (left, center, right) regardless of text direction. */}
-                  <div className="grid grid-cols-3 gap-1.5" dir="ltr">
+                  <div className="grid grid-cols-3 gap-2.5 px-0.5" dir="ltr">
                     {question.answers.map((a, i) => {
                       const right = feedback && i === question.safe;
                       const wrong = feedback === "wrong" && i === chosen && i !== question.safe;
                       const here = !feedback && i === hud.lane;
+                      const fill = right ? GREEN : wrong ? RED : here ? "#fde68a" : "#fffaf0";
+                      const rim = right
+                        ? GREEN_DARK
+                        : wrong
+                          ? "#8e2a1a"
+                          : here
+                            ? OUTLINE
+                            : "#a8825c";
                       return (
                         <div
                           key={i}
                           dir={rtl ? "rtl" : "ltr"}
-                          className="relative flex min-h-[2.5em] items-center justify-center rounded-xl px-1 py-1 text-center font-bold leading-tight break-words transition-all duration-150"
+                          className="relative flex min-h-[2.6em] items-center justify-center px-1 py-1 text-center font-bold leading-[1.1] break-words"
                           style={{
+                            ...pixelBox(fill, rim, 3),
                             fontSize: answerPx,
-                            color: right || wrong ? "#fff" : "#3a1f08",
-                            background: right
-                              ? "linear-gradient(#3fb36c, #23864a)"
-                              : wrong
-                                ? "linear-gradient(#d65a43, #a8321f)"
-                                : here
-                                  ? "linear-gradient(#fff3c4, #f4cf76)"
-                                  : "linear-gradient(#fbf0d2, #ecd7a4)",
-                            boxShadow: here
-                              ? "0 0 0 2px #c48a2a, 0 0 14px rgba(255,190,70,.75), inset 0 1px 0 rgba(255,255,255,.8)"
-                              : "0 0 0 1px rgba(120,76,30,.35), inset 0 1px 0 rgba(255,255,255,.7)",
-                            transform: here ? "translateY(-1px)" : undefined,
+                            color: right || wrong ? "#fffaf0" : INK,
+                            transform: here ? "translateY(-2px)" : undefined,
                           }}
                         >
                           {here && (
                             <span
                               aria-hidden
-                              className="absolute -top-[7px] left-1/2 h-0 w-0 -translate-x-1/2 border-x-[6px] border-t-[7px] border-x-transparent border-t-[#c48a2a]"
-                            />
+                              className="absolute -top-[13px] left-1/2 -translate-x-1/2"
+                            >
+                              <PixelIcon icon="arrowDown" scale={2} />
+                            </span>
                           )}
                           {a}
                         </div>
@@ -367,8 +379,8 @@ export function RunnerGame({ lang, onExit }: { lang: Language; onExit: () => voi
             {tierToast !== null && (
               <div className="pointer-events-none absolute inset-x-0 top-[42%] z-10 flex justify-center">
                 <div
-                  className="rounded-full px-6 py-2 text-xl font-bold tracking-[0.2em] text-[#fff1cf] animate-in zoom-in duration-300"
-                  style={{ ...plate(false), fontFamily: SERIF, boxShadow: "0 0 34px rgba(255,200,120,.6)" }}
+                  className="rp-badge px-5 py-1.5 text-2xl font-bold tracking-[0.12em]"
+                  style={{ ...pixelBox("#fde68a", OUTLINE, 4), color: INK }}
                 >
                   {t("level")} {tierToast}
                 </div>
@@ -383,7 +395,6 @@ export function RunnerGame({ lang, onExit }: { lang: Language; onExit: () => voi
               <MistakeBanner mistake={mistake} lang={lang} t={t} onDone={() => setMistake(null)} />
             </div>
 
-            {/* Sling */}
             <SlingButton
               charge={hud.sling}
               label={hud.sling >= 1 ? rt("sling") : `${slingSecs}s`}
@@ -394,146 +405,175 @@ export function RunnerGame({ lang, onExit }: { lang: Language; onExit: () => voi
         )}
 
         {phase === "loading" && (
-          <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-[#2a1608]/70 text-amber-50">
-            <span className="h-9 w-9 animate-spin rounded-full border-[3px] border-amber-200/30 border-t-amber-200" />
-            <span style={{ fontFamily: SERIF, fontSize: 20 }}>{t("loading")}</span>
+          <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-[#2e1a12]/55">
+            <div className="rp-bob">
+              <img src={MANNA_ICON_URL} alt="" className="rp-px h-12 w-12" />
+            </div>
+            <span
+              className="px-3 py-1 text-xl font-bold"
+              style={{ ...pixelBox(CREAM, OUTLINE, 3), color: INK }}
+            >
+              {t("loading")}
+            </span>
           </div>
         )}
 
         {phase === "error" && (
-          <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-4 bg-black/60 px-6 text-center text-amber-50">
-            <MenuButton onClick={exit}>{rt("back")}</MenuButton>
+          <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-4 bg-[#2e1a12]/60 px-6 text-center">
+            <CreamButton onClick={exit}>{rt("back")}</CreamButton>
           </div>
         )}
 
         {phase === "ready" && (
           <div
-            className="absolute inset-0 z-30 flex flex-col items-center px-6 text-center"
+            className="absolute inset-0 z-30 flex flex-col items-center px-5 text-center"
             style={{
               background:
-                "linear-gradient(180deg, rgba(30,14,4,.55) 0%, rgba(30,14,4,.15) 38%, rgba(30,14,4,.1) 55%, rgba(30,14,4,.7) 100%)",
-              paddingTop: `calc(${SAFE_TOP} + 64px)`,
+                "linear-gradient(180deg, rgba(46,26,18,.42) 0%, rgba(46,26,18,.08) 34%, rgba(46,26,18,0) 55%, rgba(46,26,18,.5) 100%)",
+              paddingTop: `calc(${SAFE_TOP} + 62px)`,
               paddingBottom: SAFE_BOTTOM,
             }}
             dir={rtl ? "rtl" : "ltr"}
           >
-            <BackButton label={rt("back")} onClick={exit} />
-            <Logo subtitle={rt("menuButton")} />
+            <div className="absolute start-3" style={{ top: SAFE_TOP }}>
+              <RoundButton label={rt("back")} onClick={exit} size={46}>
+                <span className="rtl:-scale-x-100">
+                  <PixelIcon icon="back" scale={3} />
+                </span>
+              </RoundButton>
+            </div>
+            <Logo subtitle={rt("mapName")} />
             <ul
-              className="rg-rise mt-5 w-full max-w-[340px] space-y-1.5 rounded-2xl p-3.5 text-[13px] leading-snug text-[#fff1cf]"
-              style={{ ...plate(false), animationDelay: ".15s" }}
+              className="rp-rise mt-5 w-full max-w-[350px] space-y-2 px-3 py-3 text-[14px] leading-snug"
+              style={{ ...pixelBox(CREAM, OUTLINE, 4), color: INK, animationDelay: ".1s" }}
             >
-              <li className="flex items-start gap-2">
-                <HintIcon kind="swipe" />
-                <span className="flex-1 text-start">{rt("hintTouch")}</span>
-              </li>
-              <li className="flex items-start gap-2">
-                <HintIcon kind="keys" />
-                <span className="flex-1 text-start">{rt("hintKeys")}</span>
-              </li>
-              <li className="flex items-start gap-2 font-semibold text-[#ffd98a]">
-                <HintIcon kind="gate" />
-                <span className="flex-1 text-start">{rt("hintGates")}</span>
-              </li>
+              <Hint icon="swipe" text={rt("hintTouch")} />
+              <Hint icon="keys" text={rt("hintKeys")} />
+              <Hint icon="fence" text={rt("hintObstacles")} />
+              <Hint icon="gate" text={rt("hintGates")} strong />
             </ul>
             <div className="flex-1" />
             <button
               type="button"
               data-runner-begin
               onClick={begin}
-              className="rg-cta rg-rise rounded-full px-14 py-4 text-xl font-bold tracking-[0.25em] text-[#3a1f08]"
-              style={{ ...goldButton, animationDelay: ".3s" }}
+              className="rp-btn rp-pulse rounded-full px-14 py-3.5 text-[26px] font-bold tracking-[0.12em] text-[#fffaf0]"
+              style={greenButton}
             >
               {t("begin")}
             </button>
             {best > 0 && (
-              <p className="rg-rise mt-3 text-sm text-amber-100/90" style={{ animationDelay: ".4s" }}>
-                {t("best")}: <span className="font-bold tabular-nums">{best.toLocaleString("en-US")}</span>
+              <p
+                className="mt-3 px-2.5 py-0.5 text-[15px]"
+                style={{ ...pixelBox(CREAM, OUTLINE, 3), color: INK }}
+              >
+                {t("best")}:{" "}
+                <span className="font-bold tabular-nums">{best.toLocaleString("en-US")}</span>
               </p>
             )}
-            <p className="mt-2 text-[11px] text-amber-100/70">{rt("prototypeNote")}</p>
+            <p
+              className="mt-2 text-[12px] text-[#fffaf0]"
+              style={{ textShadow: "0 1px 0 #2e1a12" }}
+            >
+              {rt("prototypeNote")}
+            </p>
           </div>
         )}
 
         {phase === "paused" && (
-          <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#1c0e04]/60 px-6 backdrop-blur-sm">
+          <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#2e1a12]/55 px-6">
             <Panel>
               <h2
-                className="text-center text-3xl font-semibold tracking-[0.18em] text-[#fff1cf]"
-                style={{ fontFamily: SERIF }}
+                className="text-center text-[32px] font-bold tracking-[0.1em]"
+                style={{ color: INK }}
               >
                 {rt("paused")}
               </h2>
-              <div className="mt-5 flex flex-col items-center gap-3">
+              <div className="mt-5 flex flex-col items-center gap-3.5">
                 <button
                   type="button"
                   onClick={() => engineRef.current?.resume()}
-                  className="rg-cta rounded-full px-12 py-3.5 text-lg font-bold tracking-[0.2em] text-[#3a1f08]"
-                  style={goldButton}
+                  className="rp-btn rounded-full px-12 py-3 text-xl font-bold tracking-[0.1em] text-[#fffaf0]"
+                  style={greenButton}
                 >
                   {rt("resume")}
                 </button>
-                <MenuButton onClick={exit}>{t("mainMenu")}</MenuButton>
+                <CreamButton onClick={exit}>{t("mainMenu")}</CreamButton>
               </div>
             </Panel>
           </div>
         )}
 
         {phase === "over" && result && (
-          <div className="absolute inset-0 z-30 overflow-y-auto overscroll-contain bg-[#1c0e04]/75">
+          <div className="absolute inset-0 z-30 overflow-y-auto overscroll-contain bg-[#2e1a12]/65">
             <div
               className="flex min-h-full flex-col items-center justify-center px-4 text-center"
-              style={{ paddingTop: `calc(${SAFE_TOP} + 16px)`, paddingBottom: `calc(${SAFE_BOTTOM} + 16px)` }}
+              style={{
+                paddingTop: `calc(${SAFE_TOP} + 16px)`,
+                paddingBottom: `calc(${SAFE_BOTTOM} + 16px)`,
+              }}
               dir={rtl ? "rtl" : "ltr"}
             >
               <Panel>
                 <h2
-                  className="text-[28px] font-semibold tracking-[0.16em] text-[#fff1cf]"
-                  style={{ fontFamily: SERIF }}
+                  className="text-[30px] font-bold leading-tight tracking-[0.08em]"
+                  style={{ color: INK }}
                 >
                   {rt("runOver")}
                 </h2>
                 {newBest && (
                   <div
-                    className="rg-badge mx-auto mt-2 w-fit rounded-full px-3 py-0.5 text-xs font-bold tracking-widest text-[#3a1f08]"
-                    style={goldButton}
+                    className="rp-badge mx-auto mt-2 w-fit px-2.5 py-0.5 text-[13px] font-bold tracking-wider"
+                    style={{ ...pixelBox("#fde68a", OUTLINE, 3), color: INK }}
                   >
                     {t("newPersonalBest")}
                   </div>
                 )}
                 <div
-                  className="rg-logo mt-2 text-6xl font-extrabold tabular-nums"
-                  style={{ filter: "drop-shadow(0 2px 0 rgba(70,30,0,.6)) drop-shadow(0 0 18px rgba(255,190,90,.45))" }}
+                  className="mt-2 text-[56px] font-bold leading-none tabular-nums text-[#fbd25a]"
+                  style={{ textShadow: outlineShadow(3, OUTLINE) }}
                 >
                   {result.score.toLocaleString("en-US")}
                 </div>
-                <div className="text-[10px] uppercase tracking-[0.3em] text-amber-200/70">{t("score")}</div>
-                <div className="mt-4 grid grid-cols-3 gap-1 rounded-2xl border border-[#e8c37a]/25 bg-black/30 p-3">
-                  <Stat value={`${result.distance.toLocaleString("en-US")} m`} label={rt("distance")} />
+                <div className="mt-1 text-[12px] uppercase tracking-[0.25em] text-[#8b4e34]">
+                  {t("score")}
+                </div>
+                <div
+                  className="mt-4 grid grid-cols-3 gap-1 p-2.5"
+                  style={pixelBox("#fffaf0", "#a8825c", 3)}
+                >
+                  <Stat
+                    value={`${result.distance.toLocaleString("en-US")} m`}
+                    label={rt("distance")}
+                  />
                   <Stat
                     value={String(result.manna)}
                     label={rt("manna")}
-                    icon={<img src={MANNA_ICON_URL} alt="" className="h-4 w-4" />}
+                    icon={<img src={MANNA_ICON_URL} alt="" className="rp-px h-4 w-4" />}
                   />
                   <Stat value={best.toLocaleString("en-US")} label={t("best")} />
                 </div>
                 {stats && (
-                  <div className="[&>*]:!w-full">
+                  // The shared summary is a dark card; it sits on a wood inset here.
+                  <div
+                    className="mt-5 p-1 [&>*]:!mt-0 [&>*]:!w-full [&>*]:!rounded-none [&>*]:!border-0"
+                    style={pixelBox("#6b3b26", OUTLINE, 3)}
+                  >
                     <RunSummary stats={stats} lang={lang} t={t} />
                   </div>
                 )}
-                <div className="mt-5 flex flex-wrap justify-center gap-3">
+                <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
                   <button
                     type="button"
                     onClick={begin}
-                    className="rg-cta rounded-full px-9 py-3 font-bold tracking-[0.2em] text-[#3a1f08]"
-                    style={goldButton}
+                    className="rp-btn rounded-full px-9 py-3 text-lg font-bold tracking-[0.1em] text-[#fffaf0]"
+                    style={greenButton}
                   >
                     {t("tryAgain")}
                   </button>
-                  <MenuButton onClick={exit}>{t("mainMenu")}</MenuButton>
+                  <CreamButton onClick={exit}>{t("mainMenu")}</CreamButton>
                 </div>
-                <p className="mt-3 text-[11px] text-amber-100/60">{rt("prototypeNote")}</p>
+                <p className="mt-3 text-[11px] text-[#8b4e34]">{rt("prototypeNote")}</p>
               </Panel>
             </div>
           </div>
@@ -545,67 +585,119 @@ export function RunnerGame({ lang, onExit }: { lang: Language; onExit: () => voi
 
 // ----- Styling helpers -----
 
-/** Dark bronze HUD plate with a thin gold rim. */
-function plate(round: boolean): React.CSSProperties {
+/**
+ * Pixel box: a flat fill with a hard border drawn by four offset shadows,
+ * which leaves the corners notched like a pixel-art dialog, a darker bottom
+ * edge and a hard drop shadow.
+ */
+function pixelBox(fill: string, border: string, px: number): React.CSSProperties {
   return {
-    background: "linear-gradient(180deg, rgba(74,42,18,.82), rgba(34,18,7,.82))",
-    boxShadow:
-      "inset 0 1px 0 rgba(255,226,160,.35), 0 0 0 1px rgba(232,195,122,.55), 0 3px 10px rgba(20,8,0,.35)",
-    backdropFilter: "blur(4px)",
-    WebkitBackdropFilter: "blur(4px)",
-    borderRadius: round ? 9999 : undefined,
+    background: fill,
+    boxShadow: [
+      `0 -${px}px 0 0 ${border}`,
+      `0 ${px}px 0 0 ${border}`,
+      `-${px}px 0 0 0 ${border}`,
+      `${px}px 0 0 0 ${border}`,
+      `inset 0 -${px}px 0 0 rgba(120, 70, 30, .16)`,
+      `0 ${px * 2}px 0 0 rgba(46, 26, 18, .32)`,
+    ].join(", "),
   };
 }
 
-const goldButton: React.CSSProperties = {
-  background: "linear-gradient(180deg, #fff3c8 0%, #f6cf6e 45%, #d89a35 100%)",
-  border: "1px solid rgba(120,70,10,.6)",
-  textShadow: "0 1px 0 rgba(255,250,230,.7)",
+/** Text outline built from hard offset shadows (no blur). */
+function outlineShadow(px: number, col: string): string {
+  return [
+    `-${px}px 0 0 ${col}`,
+    `${px}px 0 0 ${col}`,
+    `0 -${px}px 0 ${col}`,
+    `0 ${px}px 0 ${col}`,
+    `-${px}px -${px}px 0 ${col}`,
+    `${px}px -${px}px 0 ${col}`,
+    `-${px}px ${px}px 0 ${col}`,
+    `${px}px ${px}px 0 ${col}`,
+    `0 ${px * 2}px 0 #2e1a12`,
+  ].join(", ");
+}
+
+const greenButton: React.CSSProperties = {
+  background: GREEN,
+  border: `3px solid ${OUTLINE}`,
+  boxShadow: `inset 0 3px 0 ${GREEN_LIGHT}, inset 0 -4px 0 ${GREEN_DARK}, 0 4px 0 rgba(46,26,18,.45)`,
+  textShadow: `0 2px 0 ${GREEN_DARK}`,
 };
 
 function Panel({ children }: { children: React.ReactNode }) {
   return (
     <div
-      className="rg-rise relative w-full max-w-[360px] rounded-3xl px-5 py-6"
-      style={{
-        background: "linear-gradient(180deg, rgba(82,48,20,.94), rgba(38,20,8,.96))",
-        boxShadow:
-          "inset 0 1px 0 rgba(255,226,160,.35), 0 0 0 1.5px rgba(232,195,122,.7), 0 0 0 5px rgba(60,30,8,.55), 0 20px 50px rgba(0,0,0,.5)",
-      }}
+      className="rp-rise relative w-full max-w-[360px] px-5 py-5"
+      style={pixelBox(CREAM, OUTLINE, 4)}
     >
       {children}
     </div>
   );
 }
 
+function CreamButton({ onClick, children }: { onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="rp-btn rounded-full px-8 py-2.5 text-[17px] font-bold tracking-[0.06em]"
+      style={{
+        background: "#fffaf0",
+        color: INK,
+        border: `3px solid ${OUTLINE}`,
+        boxShadow: `inset 0 -4px 0 ${CREAM_SHADE}, 0 4px 0 rgba(46,26,18,.4)`,
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
+function RoundButton({
+  label,
+  onClick,
+  size,
+  children,
+}: {
+  label: string;
+  onClick: () => void;
+  size: number;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      onClick={onClick}
+      className="rp-btn pointer-events-auto flex items-center justify-center rounded-full"
+      style={{ ...greenButton, width: size, height: size }}
+    >
+      {children}
+    </button>
+  );
+}
+
 function Logo({ subtitle }: { subtitle: string }) {
   return (
-    <div className="rg-float flex flex-col items-center" dir="ltr">
+    <div className="rp-bob flex flex-col items-center" dir="ltr">
       <div
-        className="rg-logo text-[44px] font-semibold uppercase leading-[0.9] tracking-[0.08em]"
-        style={{
-          fontFamily: SERIF,
-          filter: "drop-shadow(0 2px 0 #5a2c08) drop-shadow(0 4px 10px rgba(40,15,0,.6))",
-        }}
+        className="text-[40px] font-bold uppercase leading-[1] tracking-[0.06em] text-[#fffaf0]"
+        style={{ textShadow: outlineShadow(3, OUTLINE) }}
       >
         Bible Trivia
       </div>
-      <div className="mt-1 flex items-center gap-3">
-        <span className="h-[2px] w-12 bg-gradient-to-r from-transparent to-[#f6d27a]" />
-        <span
-          className="rg-logo text-[64px] font-semibold uppercase leading-[0.95] tracking-[0.18em]"
-          style={{
-            fontFamily: SERIF,
-            filter: "drop-shadow(0 3px 0 #5a2c08) drop-shadow(0 6px 14px rgba(40,15,0,.6))",
-          }}
-        >
-          Run
-        </span>
-        <span className="h-[2px] w-12 bg-gradient-to-l from-transparent to-[#f6d27a]" />
+      <div
+        className="mt-1 text-[76px] font-bold uppercase leading-[0.95] tracking-[0.1em] text-[#fbd25a]"
+        style={{ textShadow: outlineShadow(4, OUTLINE) }}
+      >
+        Run
       </div>
       <div
-        className="mt-2 rounded-full px-4 py-1 text-[13px] font-semibold tracking-wider text-[#fff1cf]"
-        style={plate(true)}
+        className="mt-3 px-3 py-0.5 text-[15px] font-bold tracking-wide"
+        style={{ ...pixelBox(CREAM, OUTLINE, 3), color: INK }}
       >
         {subtitle}
       </div>
@@ -613,43 +705,62 @@ function Logo({ subtitle }: { subtitle: string }) {
   );
 }
 
-function Heart({ full }: { full: boolean }) {
+function Hint({ icon, text, strong }: { icon: IconName; text: string; strong?: boolean }) {
   return (
-    <svg viewBox="0 0 24 22" width="22" height="20" aria-hidden className={full ? "" : "rg-pop"}>
-      <defs>
-        <linearGradient id="rg-heart" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0" stopColor="#ff8a8a" />
-          <stop offset="0.55" stopColor="#e0283c" />
-          <stop offset="1" stopColor="#8e0f22" />
-        </linearGradient>
-      </defs>
-      <path
-        d="M12 21s-8.6-5.4-10.6-10.3C-.1 6.9 2.4 2 6.6 2c2.4 0 4 1.4 5.4 3.3C13.4 3.4 15 2 17.4 2c4.2 0 6.7 4.9 5.2 8.7C20.6 15.6 12 21 12 21z"
-        fill={full ? "url(#rg-heart)" : "rgba(30,14,4,.6)"}
-        stroke={full ? "#5a0a14" : "rgba(232,195,122,.45)"}
-        strokeWidth="1.2"
-      />
-      {full && <ellipse cx="7.4" cy="7" rx="2.6" ry="1.7" fill="rgba(255,255,255,.55)" transform="rotate(-30 7.4 7)" />}
-    </svg>
+    <li className={`flex items-start gap-2.5 ${strong ? "font-bold text-[#23593a]" : ""}`}>
+      <span className="mt-[2px] shrink-0">
+        <PixelIcon icon={icon} scale={2} />
+      </span>
+      <span className="flex-1 text-start">{text}</span>
+    </li>
+  );
+}
+
+function Portrait() {
+  return (
+    <div
+      className="mt-0.5 shrink-0 p-[3px]"
+      style={{ ...pixelBox("#cfdc5a", OUTLINE, 3), margin: 3 }}
+    >
+      <img src={PORTRAIT_URL} alt="" className="rp-px block h-[60px] w-[48px]" />
+    </div>
+  );
+}
+
+/** Three red segments, one per life. */
+function LifeBar({ lives }: { lives: number }) {
+  return (
+    <div className="flex gap-[3px] p-[3px]" style={{ background: OUTLINE }}>
+      {[0, 1, 2].map((i) => (
+        <span
+          key={`${i}-${i < lives}`}
+          className={i < lives ? "" : "rp-pop"}
+          style={{
+            width: 16,
+            height: 12,
+            background: i < lives ? RED : "#8b6a55",
+            boxShadow:
+              i < lives
+                ? "inset 0 3px 0 #f07f63, inset 0 -3px 0 #a8321f"
+                : "inset 0 -3px 0 #6b4f3e",
+          }}
+        />
+      ))}
+    </div>
   );
 }
 
 function ComboBadge({ value }: { value: number }) {
   return (
     <span
-      className="rg-badge flex h-9 items-center gap-0.5 rounded-full px-2.5 text-[17px] font-extrabold text-[#3a1f08]"
+      className="rp-badge flex items-center gap-1 py-0.5 pe-1.5 ps-1 text-[18px] font-bold leading-none"
       style={{
-        ...goldButton,
-        boxShadow: "0 0 0 1px rgba(255,240,200,.6), 0 0 16px rgba(255,190,70,.85)",
+        ...pixelBox("#f59a1e", OUTLINE, 3),
+        color: "#fffaf0",
+        textShadow: "0 2px 0 #b2410e",
       }}
     >
-      <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden>
-        <path
-          d="M12 2c1 4 5 5.5 5 10.5A5 5 0 0 1 7 12.5c0-2 1-3.3 2-4.3.3 1.7 1.2 2.6 2.2 2.8C10.6 8 11 5 12 2z"
-          fill="#b2410e"
-        />
-      </svg>
-      ×{value}
+      <PixelIcon icon="flame" scale={2} />×{value}
     </span>
   );
 }
@@ -666,7 +777,7 @@ function SlingButton({
   onFire: () => void;
 }) {
   const ready = charge >= 1;
-  const R = 36;
+  const R = 37;
   const C = 2 * Math.PI * R;
   return (
     <button
@@ -676,51 +787,40 @@ function SlingButton({
         e.stopPropagation();
         onFire();
       }}
-      className={`absolute z-10 h-[82px] w-[82px] rounded-full active:scale-95 ${ready ? "rg-ready" : ""}`}
-      style={{
-        right: "max(14px, env(safe-area-inset-right))",
-        bottom: SAFE_BOTTOM,
-        transition: "transform .1s",
-      }}
+      className={`rp-btn absolute z-10 h-[84px] w-[84px] rounded-full ${ready ? "rp-pulse" : ""}`}
+      style={{ right: "max(14px, env(safe-area-inset-right))", bottom: SAFE_BOTTOM }}
     >
-      <svg viewBox="0 0 82 82" width="82" height="82" className="absolute inset-0" aria-hidden>
-        <defs>
-          <radialGradient id="rg-sling-face" cx="0.4" cy="0.3" r="0.8">
-            <stop offset="0" stopColor={ready ? "#a8682c" : "#6d5a48"} />
-            <stop offset="1" stopColor={ready ? "#4a2508" : "#2d241c"} />
-          </radialGradient>
-          <linearGradient id="rg-sling-ring" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stopColor="#fff1b8" />
-            <stop offset="1" stopColor="#e0a03a" />
-          </linearGradient>
-        </defs>
-        <circle cx="41" cy="41" r="40" fill="rgba(20,10,2,.55)" />
-        <circle cx="41" cy="41" r={R} fill="none" stroke="rgba(255,235,190,.18)" strokeWidth="5" />
+      {/* Cooldown ring around the round green button. */}
+      <svg viewBox="0 0 84 84" width="84" height="84" className="absolute inset-0" aria-hidden>
+        <circle cx="42" cy="42" r="41" fill={OUTLINE} />
+        <circle cx="42" cy="42" r={R} fill="none" stroke="#8b6a55" strokeWidth="6" />
         <circle
-          cx="41"
-          cy="41"
+          cx="42"
+          cy="42"
           r={R}
           fill="none"
-          stroke="url(#rg-sling-ring)"
-          strokeWidth="5"
-          strokeLinecap="round"
+          stroke="#fbd25a"
+          strokeWidth="6"
           strokeDasharray={`${C * charge} ${C}`}
-          transform="rotate(-90 41 41)"
-          style={{ transition: "stroke-dasharray .1s linear" }}
+          transform="rotate(-90 42 42)"
         />
-        <circle cx="41" cy="41" r="31" fill="url(#rg-sling-face)" stroke="rgba(255,226,160,.5)" strokeWidth="1" />
-        {/* Sling: two cords and a pouch with a stone. */}
-        <g transform="translate(41 36)" stroke={ready ? "#ffe9b8" : "#bfae98"} fill="none" strokeLinecap="round">
-          <path d="M-13 -11 C -9 -1, -6 4, -3 6" strokeWidth="2.2" />
-          <path d="M13 -11 C 9 -1, 6 4, 3 6" strokeWidth="2.2" />
-          <path d="M-5 5 Q 0 11 5 5" strokeWidth="3" />
-        </g>
-        <circle cx="41" cy="44" r="3.8" fill={ready ? "#e9e1d4" : "#8d8378"} />
+        <circle cx="42" cy="42" r="32" fill={OUTLINE} />
+        <circle cx="42" cy="42" r="30" fill={ready ? GREEN : "#7f8f6a"} />
+        <path
+          d="M17 38 A 25 25 0 0 1 67 38"
+          fill="none"
+          stroke={ready ? GREEN_LIGHT : "#a3ae8f"}
+          strokeWidth="3"
+        />
       </svg>
+      <span className="absolute left-1/2 top-[17px] -translate-x-1/2">
+        <PixelIcon icon="sling" scale={3} />
+      </span>
       <span
-        className={`absolute inset-x-0 bottom-[13px] text-center text-[10px] font-bold leading-none ${
-          ready ? "text-[#ffe9b8]" : "text-stone-300"
-        }`}
+        className="absolute inset-x-0 bottom-[13px] text-center text-[12px] font-bold leading-none text-[#fffaf0]"
+        style={{
+          textShadow: `0 1px 0 ${OUTLINE}, 1px 0 0 ${OUTLINE}, -1px 0 0 ${OUTLINE}, 0 -1px 0 ${OUTLINE}`,
+        }}
       >
         {label}
       </span>
@@ -728,88 +828,146 @@ function SlingButton({
   );
 }
 
-function CardCorners() {
-  const c = "absolute h-3 w-3 border-[#9a6a2c]/70";
-  return (
-    <>
-      <span aria-hidden className={`${c} left-1.5 top-1.5 rounded-tl-md border-l-2 border-t-2`} />
-      <span aria-hidden className={`${c} right-1.5 top-1.5 rounded-tr-md border-r-2 border-t-2`} />
-      <span aria-hidden className={`${c} bottom-1.5 left-1.5 rounded-bl-md border-b-2 border-l-2`} />
-      <span aria-hidden className={`${c} bottom-1.5 right-1.5 rounded-br-md border-b-2 border-r-2`} />
-    </>
-  );
-}
-
-function HintIcon({ kind }: { kind: "swipe" | "keys" | "gate" }) {
-  return (
-    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden className="mt-[1px] shrink-0">
-      {kind === "swipe" && (
-        <g fill="none" stroke="#ffd98a" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M4 12h16M4 12l3-3M4 12l3 3M20 12l-3-3M20 12l-3 3" />
-          <path d="M12 4v16M12 4l-3 3M12 4l3 3M12 20l-3-3M12 20l3-3" opacity=".55" />
-        </g>
-      )}
-      {kind === "keys" && (
-        <g fill="none" stroke="#ffd98a" strokeWidth="1.6">
-          <rect x="9" y="3" width="6" height="6" rx="1.2" />
-          <rect x="2" y="11" width="6" height="6" rx="1.2" />
-          <rect x="9" y="11" width="6" height="6" rx="1.2" />
-          <rect x="16" y="11" width="6" height="6" rx="1.2" />
-          <rect x="5" y="19" width="14" height="3" rx="1.2" opacity=".6" />
-        </g>
-      )}
-      {kind === "gate" && (
-        <g fill="#ffd98a">
-          <rect x="3" y="3" width="18" height="3.2" rx="0.8" />
-          <rect x="4.5" y="6" width="3.2" height="15" />
-          <rect x="16.3" y="6" width="3.2" height="15" />
-          <path d="M9.5 15.5l2 2 4-4.5" fill="none" stroke="#ffd98a" strokeWidth="1.8" strokeLinecap="round" />
-        </g>
-      )}
-    </svg>
-  );
-}
-
 function Stat({ value, label, icon }: { value: string; label: string; icon?: React.ReactNode }) {
   return (
     <div className="flex flex-col items-center">
-      <span className="flex items-center gap-1 text-lg font-semibold tabular-nums text-amber-50" dir="ltr">
+      <span
+        className="flex items-center gap-1 text-[19px] font-bold tabular-nums"
+        style={{ color: INK }}
+        dir="ltr"
+      >
         {icon}
         {value}
       </span>
-      <span className="text-[9px] uppercase leading-tight tracking-[0.15em] text-amber-200/60">
+      <span className="text-[10px] uppercase leading-tight tracking-[0.1em] text-[#8b4e34]">
         {label}
       </span>
     </div>
   );
 }
 
-function MenuButton({ onClick, children }: { onClick: () => void; children: React.ReactNode }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="rounded-full px-8 py-3 font-semibold tracking-[0.15em] text-[#fff1cf] transition-transform active:scale-95"
-      style={plate(true)}
-    >
-      {children}
-    </button>
-  );
-}
+// ----- Pixel icons -----
 
-function BackButton({ label, onClick }: { label: string; onClick: () => void }) {
+// Each icon is a grid of characters; every character maps to a colour.
+const ICON_COLORS: Record<string, string> = {
+  o: OUTLINE,
+  r: RED,
+  w: "#fffaf0",
+  d: "#a8321f",
+  e: "#8b6a55",
+  c: CREAM,
+  y: "#fbd25a",
+  Y: "#f59a1e",
+  g: GREEN,
+  G: GREEN_DARK,
+  b: "#c06d40",
+  B: "#8b4e34",
+  s: "#b3ae95",
+  S: "#7d735b",
+};
+
+const ICONS = {
+  heart: [
+    ".oo...oo.",
+    "owro.orro",
+    "owrrorrro",
+    "orrrrrrdo",
+    ".orrrrdo.",
+    "..orrdo..",
+    "...odo...",
+    "....o....",
+  ],
+  heartEmpty: [
+    ".oo...oo.",
+    "oeeo.oeeo",
+    "oeeeoeeeo",
+    "oeeeeeeeo",
+    ".oeeeeeo.",
+    "..oeeeo..",
+    "...oeo...",
+    "....o....",
+  ],
+  pause: ["ww.ww", "ww.ww", "ww.ww", "ww.ww", "ww.ww", "ww.ww"],
+  back: ["...w....", "..ww....", ".wwwwwww", "wwwwwwww", ".wwwwwww", "..ww....", "...w...."],
+  arrowDown: ["ooooooo", "oyyyyyo", ".oyyyo.", "..oyo..", "...o..."],
+  flame: ["...o...", "..oyo..", ".oyyo..", ".oyYyo.", "oyYwYyo", "oyYwYyo", ".oyyyo.", "..ooo.."],
+  // Sling: two cords and a pouch holding a stone.
+  sling: [
+    "w.........w",
+    ".w.......w.",
+    ".w.......w.",
+    "..w.....w..",
+    "..w.....w..",
+    "...wsssw...",
+    "...ssSSs...",
+    "....sss....",
+  ],
+  swipe: [
+    "....oo....",
+    "...oyyo...",
+    "....oo....",
+    ".o..oo..o.",
+    "oyooyyooyo",
+    ".o..oo..o.",
+    "....oo....",
+    "...oyyo...",
+    "....oo....",
+  ],
+  keys: ["...ooooo...", "...ocwco...", "...ooooo...", "ooooooooooo", "ocwcocwcocw", "ooooooooooo"],
+  fence: [
+    ".o...o...o.",
+    "obo.obo.obo",
+    "obBoobBoobo",
+    "obbbbbbbbbo",
+    "oBBBBBBBBBo",
+    "obo.obo.obo",
+    "obo.obo.obo",
+    "ooo.ooo.ooo",
+  ],
+  gate: [
+    "ooooooooooo",
+    "obbbbbbbbbo",
+    "ooooooooooo",
+    ".ob.....bo.",
+    ".obocccobo.",
+    ".obocgcobo.",
+    ".obocccobo.",
+    ".ob.....bo.",
+    ".oo.....oo.",
+  ],
+} satisfies Record<string, string[]>;
+
+type IconName = keyof typeof ICONS;
+
+/** A tiny pixel-art icon drawn as SVG rects (crisp at any scale). */
+function PixelIcon({ icon, scale }: { icon: IconName; scale: number }) {
+  const rows = ICONS[icon];
+  const w = Math.max(...rows.map((r) => r.length));
+  const h = rows.length;
+  const rects: React.ReactNode[] = [];
+  rows.forEach((row, y) => {
+    let x = 0;
+    while (x < row.length) {
+      const ch = row[x];
+      let run = 1;
+      while (x + run < row.length && row[x + run] === ch) run++;
+      if (ch !== ".")
+        rects.push(
+          <rect key={`${x}-${y}`} x={x} y={y} width={run} height={1} fill={ICON_COLORS[ch]} />,
+        );
+      x += run;
+    }
+  });
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-label={label}
-      className="absolute start-3 flex items-center gap-1.5 rounded-full px-3.5 py-2 text-sm font-semibold text-[#fff1cf] active:scale-95"
-      style={{ ...plate(true), top: SAFE_TOP }}
+    <svg
+      viewBox={`0 0 ${w} ${h}`}
+      width={w * scale}
+      height={h * scale}
+      shapeRendering="crispEdges"
+      aria-hidden
+      className="block"
     >
-      <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden className="rtl:rotate-180">
-        <path d="M15 4l-8 8 8 8" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
-      {label}
-    </button>
+      {rects}
+    </svg>
   );
 }
