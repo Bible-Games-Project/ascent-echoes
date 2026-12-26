@@ -5,22 +5,27 @@
 // The world is a straight road along +z. `dist` is how far David has run;
 // every entity stores its absolute track position `pos`, so its distance
 // ahead of David is `pos - dist`. Lanes sit at x = -1, 0, 1 (world units).
-// Rendering is a simple pinhole projection from a camera behind and above
-// David; the road is drawn as horizontal texture strips (pseudo-3D).
+// Rendering is a pinhole projection from a camera behind and above David
+// (pseudo-3D): the road is a pre-rendered texture drawn as thin horizontal
+// strips, each mapped to its exact depth range so nothing swims; sprites are
+// scaled by depth, sorted back to front, fogged toward the horizon and get a
+// baked contact shadow.
 //
 // Everything that lives inside the frame loop is preallocated (entity,
-// particle and label pools) so the loop does not allocate.
+// particle, flyer and label pools; gradients and glows are baked into
+// offscreen canvases at load / resize) so the loop does not allocate.
 
 import type { GameQuestion, Language } from "@/components/game/questionBank";
 import type { AnswerRecord } from "@/components/game/runLog";
 import { isRtl } from "@/components/game/bibleRefs";
 import { sfx } from "@/lib/sfx";
 import { RunnerQuestionFeed } from "./runnerQuestions";
-import type { RunnerImages } from "./runnerAssets";
+import { DAVID_FRAMES, DAVID_REF_H, type RunnerImages } from "./runnerAssets";
 
 // ----- Tuning -----
 const Z_SPAWN = 42; // how far ahead things appear (world units)
-const CAM_D = 2.6; // camera distance behind David
+const CAM_D_NEAR = 3.3; // camera distance behind David at the start ...
+const CAM_D_FAST = 2.85; // ... and at top speed (wider view = FOV kick)
 const HORIZON = 0.33; // horizon line, fraction of screen height
 const FEET = 0.85; // David's feet, fraction of screen height
 const LANE_PX = 0.3; // lane spacing at David's depth, fraction of width
@@ -54,6 +59,22 @@ const PTS_CORRECT = 250;
 
 const DAVID_H = 1.25;
 
+// ----- Rendering constants -----
+const PPU = 160; // ground texture pixels per world unit
+const GROUND_X = 7; // ground texture covers x = -7..7
+const PERIOD = ROAD_HALF * 2; // ground texture repeats every 3.24 units of z
+const GROUND_MIPS = 5;
+const STRIP = 2; // ground strip height, CSS px
+const Z_FAR = 70; // ground is drawn up to this depth
+const MARGIN = 44; // overdraw around the screen so roll/shake never shows edges
+const FOG_NEAR = 5;
+const FOG_FAR = 60;
+const FOG_MAX = 0.92;
+const HAZE = "#f3dcb0";
+const MOTES = 36;
+const SPEED_LINES = 26;
+const FLYERS = 14;
+
 const enum Kind {
   Rock,
   Beam,
@@ -61,6 +82,14 @@ const enum Kind {
   Manna,
   Gate,
   Prop,
+}
+
+/** An image plus a baked fog silhouette (same shape, flat haze colour). */
+interface Sprite {
+  src: CanvasImageSource;
+  w: number;
+  h: number;
+  fog: HTMLCanvasElement | null;
 }
 
 interface Ent {
@@ -72,7 +101,7 @@ interface Ent {
   /** World width; height follows the image aspect unless `h` is set. */
   w: number;
   h: number;
-  img: HTMLImageElement | null;
+  spr: Sprite | null;
   flip: boolean;
   /** Collision already evaluated (or collected). */
   resolved: boolean;
@@ -94,7 +123,31 @@ interface Particle {
   life: number;
   max: number;
   size: number;
-  color: string;
+  grow: number;
+  add: boolean;
+  spr: HTMLCanvasElement;
+}
+
+interface Mote {
+  x: number;
+  y: number;
+  z: number;
+  s: number;
+}
+
+interface SpeedLine {
+  a: number;
+  r: number;
+  v: number;
+}
+
+interface Flyer {
+  active: boolean;
+  t: number;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
 }
 
 export interface RunnerHud {
@@ -105,6 +158,8 @@ export interface RunnerHud {
   /** Sling charge, 0..1 (1 = ready). */
   sling: number;
   distance: number;
+  /** David's target lane, 0..2 (left to right). */
+  lane: number;
 }
 
 export interface RunnerResult {
@@ -144,6 +199,38 @@ function pick<T>(arr: readonly T[]): T {
   return arr[(Math.random() * arr.length) | 0];
 }
 
+function smooth(e0: number, e1: number, v: number) {
+  const t = clamp((v - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+/** Share of haze colour over an object `z` units ahead. */
+function fogAt(z: number) {
+  return FOG_MAX * smooth(FOG_NEAR, FOG_FAR, z) ** 0.85;
+}
+
+function makeCanvas(w: number, h: number): HTMLCanvasElement {
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(w));
+  c.height = Math.max(1, Math.round(h));
+  return c;
+}
+
+function ctx2d(c: HTMLCanvasElement): CanvasRenderingContext2D {
+  const g = c.getContext("2d");
+  if (!g) throw new Error("Canvas 2D is not available");
+  return g;
+}
+
+/** Deterministic random for baked textures (stable look between loads). */
+function seeded(seed: number) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
 /** Rough reading time for a question card: longer text, longer delay. */
 export function readingDelay(q: GameQuestion): number {
   let weight = 0;
@@ -161,8 +248,9 @@ export class RunnerEngine {
   private W = 1;
   private H = 1;
   private hy = 0; // horizon y
-  private G = 0; // ground projection constant: y = hy + G / (z + CAM_D)
-  private FX = 0; // horizontal projection constant: px per unit = FX / (z + CAM_D)
+  private camD = CAM_D_NEAR;
+  private G = 0; // ground projection constant: y = hy + G / (z + camD)
+  private FX = 0; // horizontal projection constant: px per unit = FX / (z + camD)
   private cx = 0;
 
   private raf = 0;
@@ -195,12 +283,20 @@ export class RunnerEngine {
   private phase = 0;
   private invuln = 0;
   private lean = 0;
+  private hitAnim = 0;
+  private lastStep = -1;
 
-  // Effects
+  // Camera and effects
+  private camX = 0;
+  private roll = 0;
+  private zoom = 0;
+  private slowT = 0;
   private shake = 0;
   private redFlash = 0;
   private goldFlash = 0;
   private lastCoinSfx = 0;
+  private fxTime = 0;
+  private cloudX = 0;
 
   // Sling
   private slingCd = 0;
@@ -218,7 +314,7 @@ export class RunnerEngine {
   private gatePos = 0;
   private clearFrom = 0;
   private clearTo = 0;
-  private labels: HTMLCanvasElement[] = [];
+  private labels: Sprite[] = [];
 
   // Spawning
   private spawnCursor = 0;
@@ -228,6 +324,53 @@ export class RunnerEngine {
   private ents: Ent[] = [];
   private drawList: Ent[] = [];
   private parts: Particle[] = [];
+  private motes: Mote[] = [];
+  private lines: SpeedLine[] = [];
+  private flyers: Flyer[] = [];
+  private mannaTx = 0;
+  private mannaTy = 0;
+
+  // Art
+  private spr: {
+    rock: Sprite;
+    beam: Sprite;
+    cart: Sprite;
+    gate: Sprite;
+    manna: Sprite;
+    palm: Sprite;
+    obelisk: Sprite;
+    column: Sprite;
+    sphinx: Sprite;
+    shrub: Sprite;
+    jars: Sprite;
+  };
+  private bannerFog: HTMLCanvasElement;
+  private ground: HTMLCanvasElement[] = [];
+  private sandMips: HTMLCanvasElement[] = [];
+  private shadowImg: HTMLCanvasElement;
+  private glowImg: HTMLCanvasElement;
+  private raysImg: HTMLCanvasElement;
+  private sparkImg: HTMLCanvasElement;
+  private stoneImg: HTMLCanvasElement;
+  private pal: {
+    gold: HTMLCanvasElement[];
+    dust: HTMLCanvasElement[];
+    shards: HTMLCanvasElement[];
+    reds: HTMLCanvasElement[];
+    mote: HTMLCanvasElement;
+  };
+  // Rebuilt on resize
+  private skyC: HTMLCanvasElement | null = null;
+  private farC: HTMLCanvasElement | null = null;
+  private midC: HTMLCanvasElement | null = null;
+  private farSand: HTMLCanvasElement | null = null;
+  private farSandTop = 0;
+  private vignette: HTMLCanvasElement | null = null;
+  private redVig: HTMLCanvasElement | null = null;
+  private fogC: HTMLCanvasElement;
+  private fogData: ImageData | null = null;
+  private fogTop = 0;
+  private fogCamD = 0;
 
   // HUD throttling
   private hudTimer = 0;
@@ -238,6 +381,7 @@ export class RunnerEngine {
     multiplier: -1,
     sling: -1,
     distance: -1,
+    lane: -1,
   };
 
   // Input
@@ -252,9 +396,7 @@ export class RunnerEngine {
     private lang: Language,
     private cb: RunnerCallbacks,
   ) {
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("Canvas 2D is not available");
-    this.ctx = ctx;
+    this.ctx = ctx2d(canvas);
     this.feed = new RunnerQuestionFeed(lang);
     for (let i = 0; i < ENT_POOL; i++) {
       this.ents.push({
@@ -265,7 +407,7 @@ export class RunnerEngine {
         y: 0,
         w: 1,
         h: 0,
-        img: null,
+        spr: null,
         flip: false,
         resolved: false,
         hit: false,
@@ -273,6 +415,47 @@ export class RunnerEngine {
         t: 0,
       });
     }
+
+    // Baked art.
+    const mk = (im: HTMLImageElement, fog = true): Sprite => ({
+      src: im,
+      w: im.naturalWidth || 1,
+      h: im.naturalHeight || 1,
+      fog: fog ? this.fogSilhouette(im, im.naturalWidth || 1, im.naturalHeight || 1) : null,
+    });
+    this.spr = {
+      rock: mk(img.rock),
+      beam: mk(img.beam),
+      cart: mk(img.cart),
+      gate: mk(img.gate),
+      manna: mk(img.manna),
+      palm: mk(img.palm),
+      obelisk: mk(img.obelisk),
+      column: mk(img.column),
+      sphinx: mk(img.sphinx),
+      shrub: mk(img.shrub),
+      jars: mk(img.jars),
+    };
+    const bw = img.banner.naturalWidth || 560;
+    const bh = img.banner.naturalHeight || 230;
+    this.bannerFog = this.fogSilhouette(img.banner, bw, bh);
+    for (let i = 0; i < 3; i++) {
+      this.labels.push({ src: makeCanvas(bw, bh), w: bw, h: bh, fog: this.bannerFog });
+    }
+    this.buildGround();
+    this.shadowImg = this.bakeShadow();
+    this.glowImg = this.bakeGlow(128, "255, 214, 110");
+    this.sparkImg = this.bakeSpark();
+    this.raysImg = this.bakeRays();
+    this.stoneImg = this.bakeDot("#6b5a49", 32, 0.75);
+    const dots = (cols: string[]) => cols.map((c) => this.bakeDot(c, 32, 0.35));
+    this.pal = {
+      gold: dots(GOLD),
+      dust: dots(DUST),
+      shards: dots(SHARDS),
+      reds: dots(REDS),
+      mote: this.bakeDot("#fff1cf", 16, 0.2),
+    };
     for (let i = 0; i < PARTICLE_POOL; i++) {
       this.parts.push({
         active: false,
@@ -284,15 +467,19 @@ export class RunnerEngine {
         life: 0,
         max: 1,
         size: 1,
-        color: GOLD[0],
+        grow: 0,
+        add: false,
+        spr: this.pal.gold[0],
       });
     }
-    for (let i = 0; i < 3; i++) {
-      const c = document.createElement("canvas");
-      c.width = 420;
-      c.height = 132;
-      this.labels.push(c);
+    for (let i = 0; i < MOTES; i++) {
+      this.motes.push({ x: rand(-5, 5), y: rand(0.05, 2.4), z: rand(-1, 30), s: rand(0.5, 1.4) });
     }
+    for (let i = 0; i < SPEED_LINES; i++) this.lines.push({ a: 0, r: 2, v: 1 });
+    for (let i = 0; i < FLYERS; i++)
+      this.flyers.push({ active: false, t: 0, x0: 0, y0: 0, x1: 0, y1: 0 });
+    this.fogC = makeCanvas(1, 1);
+
     this.resize();
     this.ro = new ResizeObserver(() => {
       this.resize();
@@ -307,6 +494,8 @@ export class RunnerEngine {
     document.addEventListener("visibilitychange", this.onVisibility);
     this.reset();
     this.render();
+    // Attract mode: the road scrolls and David runs behind the title screen.
+    this.loop();
   }
 
   // ----- Public API -----
@@ -349,6 +538,12 @@ export class RunnerEngine {
     document.removeEventListener("visibilitychange", this.onVisibility);
   }
 
+  /** Where collected manna flies to (the HUD counter), in canvas CSS px. */
+  setMannaTarget(x: number, y: number) {
+    this.mannaTx = x;
+    this.mannaTy = y;
+  }
+
   private get canAct() {
     return this.started && !this.paused && !this.over && this.dying <= 0;
   }
@@ -356,11 +551,13 @@ export class RunnerEngine {
   moveLeft() {
     if (!this.canAct) return;
     if (this.lane > 0) this.lane -= 1;
+    this.emitHud(false);
   }
 
   moveRight() {
     if (!this.canAct) return;
     if (this.lane < 2) this.lane += 1;
+    this.emitHud(false);
   }
 
   jump() {
@@ -423,8 +620,16 @@ export class RunnerEngine {
     this.H = h;
     this.cx = w / 2;
     this.hy = h * HORIZON;
-    this.G = (h * FEET - this.hy) * CAM_D;
-    this.FX = w * LANE_PX * CAM_D;
+    this.mannaTx = w * 0.62;
+    this.mannaTy = 40;
+    this.setCamera(this.camD);
+    this.bakeScreenLayers();
+  }
+
+  private setCamera(camD: number) {
+    this.camD = camD;
+    this.G = (this.H * FEET - this.hy) * camD;
+    this.FX = this.W * LANE_PX * camD;
   }
 
   private reset() {
@@ -446,9 +651,12 @@ export class RunnerEngine {
     this.jumpBuffer = 0;
     this.invuln = 0;
     this.lean = 0;
+    this.hitAnim = 0;
     this.shake = 0;
     this.redFlash = 0;
     this.goldFlash = 0;
+    this.slowT = 0;
+    this.zoom = 0;
     this.slingCd = 0;
     this.stoneActive = false;
     this.stoneTarget = null;
@@ -462,6 +670,7 @@ export class RunnerEngine {
     this.dying = 0;
     for (const e of this.ents) e.active = false;
     for (const p of this.parts) p.active = false;
+    for (const f of this.flyers) f.active = false;
     this.spawnCursor = 22; // a calm start
     this.propCursor = -4;
     this.fillProps();
@@ -487,7 +696,16 @@ export class RunnerEngine {
     this.last = now;
     if (dt > 0.05) dt = 0.05;
     else if (dt < 0) dt = 0;
-    this.update(dt);
+    // Brief slow motion after a right answer.
+    let ts = 1;
+    if (this.slowT > 0) {
+      this.slowT = Math.max(0, this.slowT - dt);
+      const s = this.slowT / 0.5;
+      ts = 1 - 0.68 * s * s;
+    }
+    if (this.started) this.update(dt * ts);
+    else this.attract(dt);
+    this.updateFx(dt, dt * ts);
     this.render();
     if (this.running) this.raf = requestAnimationFrame(this.frame);
   };
@@ -565,6 +783,18 @@ export class RunnerEngine {
     this.spawnDust(4);
   }
 
+  /** Title screen: scenery scrolls, David runs, nothing to hit. */
+  private attract(dt: number) {
+    this.dist += 7 * dt;
+    this.phase += dt * 10;
+    this.fillProps();
+    for (let i = 0; i < ENT_POOL; i++) {
+      const e = this.ents[i];
+      if (e.active && e.pos - this.dist < -2.2) e.active = false;
+    }
+    this.updateParticles(dt);
+  }
+
   private update(dt: number) {
     if (this.dying > 0) {
       this.dying -= dt;
@@ -598,7 +828,7 @@ export class RunnerEngine {
         this.py = 0;
         this.pvy = 0;
         this.landSquash = 0.16;
-        this.spawnDust(4);
+        this.spawnDust(6);
         if (this.jumpBuffer > 0) this.doJump();
       }
     }
@@ -643,7 +873,8 @@ export class RunnerEngine {
       l.manna === this.manna &&
       l.multiplier === this.multiplier &&
       l.sling === sl &&
-      l.distance === d
+      l.distance === d &&
+      l.lane === this.lane
     )
       return;
     l.score = s;
@@ -652,6 +883,7 @@ export class RunnerEngine {
     l.multiplier = this.multiplier;
     l.sling = sl;
     l.distance = d;
+    l.lane = this.lane;
     this.cb.onHud({ ...l });
   }
 
@@ -686,10 +918,8 @@ export class RunnerEngine {
       for (let i = 0; i < 3; i++) {
         const e = this.alloc(Kind.Gate, this.gatePos, i - 1);
         if (!e) break;
-        e.img = this.img.gate;
-        e.w = 1.0;
-        e.h =
-          ((e.w * (this.img.gate.naturalHeight || 1)) / (this.img.gate.naturalWidth || 1)) * 1.45;
+        e.spr = this.spr.gate;
+        e.w = 1.04;
         e.slot = i;
       }
       this.qState = 2;
@@ -715,13 +945,9 @@ export class RunnerEngine {
       this.bestStreak = Math.max(this.bestStreak, this.streak);
       this.score += PTS_CORRECT * this.multiplier;
       this.goldFlash = 0.45;
-      this.burst(
-        this.cx + (this.px * this.FX) / CAM_D,
-        this.H * FEET - (DAVID_H * 0.6 * this.FX) / CAM_D,
-        46,
-        GOLD,
-        1,
-      );
+      this.slowT = 0.5;
+      this.zoom = Math.max(this.zoom, 0.07);
+      this.burst(this.playerX(), this.H * FEET - DAVID_H * 0.6 * this.k0, 30, this.pal.gold, 1, true);
       sfx.playCorrect(this.streak >= 2);
     } else {
       this.streak = 0;
@@ -740,14 +966,9 @@ export class RunnerEngine {
     this.invuln = INVULN_T;
     this.shake = 14;
     this.redFlash = 0.4;
+    this.hitAnim = 0.38;
     if (!fromGate) sfx.playPenalty();
-    this.burst(
-      this.cx + (this.px * this.FX) / CAM_D,
-      this.H * FEET - (0.5 * this.FX) / CAM_D,
-      16,
-      REDS,
-      0.6,
-    );
+    this.burst(this.playerX(), this.H * FEET - 0.5 * this.k0, 16, this.pal.reds, 0.6, false);
     if (this.lives <= 0) {
       this.lives = 0;
       this.dying = 0.9;
@@ -783,7 +1004,7 @@ export class RunnerEngine {
       e.y = 0;
       e.w = 1;
       e.h = 0;
-      e.img = null;
+      e.spr = null;
       e.flip = false;
       e.resolved = false;
       e.hit = false;
@@ -802,15 +1023,15 @@ export class RunnerEngine {
     const e = this.alloc(kind, pos, lane - 1);
     if (!e) return;
     if (kind === Kind.Rock) {
-      e.img = this.img.rock;
-      e.w = 0.86;
+      e.spr = this.spr.rock;
+      e.w = 0.92;
     } else if (kind === Kind.Beam) {
-      e.img = this.img.beam;
+      e.spr = this.spr.beam;
       e.w = 1.02;
       e.h = 1.05;
     } else {
-      e.img = this.img.cart;
-      e.w = 0.96;
+      e.spr = this.spr.cart;
+      e.w = 0.9;
     }
   }
 
@@ -818,7 +1039,7 @@ export class RunnerEngine {
     for (let i = 0; i < count; i++) {
       const e = this.alloc(Kind.Manna, pos + i * 1.5, lane - 1);
       if (!e) return;
-      e.img = this.img.manna;
+      e.spr = this.spr.manna;
       e.w = 0.4;
       e.y = 0.35;
     }
@@ -831,7 +1052,7 @@ export class RunnerEngine {
       const f = i / 4; // 0..1 across the arc
       const e = this.alloc(Kind.Manna, pos - half + f * half * 2, lane - 1);
       if (!e) return;
-      e.img = this.img.manna;
+      e.spr = this.spr.manna;
       e.w = 0.4;
       e.y = 0.35 + 4 * f * (1 - f) * JUMP_H * 0.95;
     }
@@ -886,31 +1107,52 @@ export class RunnerEngine {
     }
   }
 
+  /** Roadside scenery in three depth bands: small near the curb, tall behind. */
   private fillProps() {
     const horizon = this.dist + Z_SPAWN + 4;
     while (this.propCursor < horizon) {
       const at = this.propCursor;
       for (let side = -1; side <= 1; side += 2) {
-        if (Math.random() < 0.3) continue;
+        if (Math.random() < 0.22) continue;
         const r = Math.random();
         const e = this.alloc(Kind.Prop, at + rand(0, 2), 0);
         if (!e) break;
         e.flip = Math.random() < 0.5;
-        if (r < 0.5) {
-          e.img = this.img.palm;
-          e.w = rand(1.1, 1.5);
-          e.x = side * rand(2.3, 3.4);
-        } else if (r < 0.82) {
-          e.img = this.img.dune;
-          e.w = rand(1.6, 2.4);
-          e.x = side * rand(2.6, 3.8);
+        let s: Sprite;
+        let h: number;
+        let x: number;
+        if (r < 0.32) {
+          s = this.spr.palm;
+          h = rand(2.4, 3.2);
+          x = rand(2.5, 3.8);
+        } else if (r < 0.46) {
+          s = this.spr.shrub;
+          h = rand(0.6, 0.9);
+          x = rand(2.3, 2.8);
+        } else if (r < 0.58) {
+          s = this.spr.jars;
+          h = rand(0.7, 0.95);
+          x = rand(2.25, 2.7);
+        } else if (r < 0.74) {
+          s = this.spr.column;
+          h = rand(2.0, 2.7);
+          x = rand(2.7, 3.5);
+        } else if (r < 0.88) {
+          s = this.spr.obelisk;
+          h = rand(2.8, 3.7);
+          x = rand(3.0, 4.4);
         } else {
-          e.img = this.img.pyramid;
-          e.w = rand(2.6, 3.6);
-          e.x = side * rand(4.2, 5.6);
+          s = this.spr.sphinx;
+          h = rand(1.7, 2.1);
+          x = rand(3.6, 4.8);
+          e.flip = false;
         }
+        e.spr = s;
+        e.h = h;
+        e.w = (h * s.w) / s.h;
+        e.x = side * x;
       }
-      this.propCursor = at + rand(3.2, 6);
+      this.propCursor = at + rand(2.4, 4.2);
     }
   }
 
@@ -936,9 +1178,10 @@ export class RunnerEngine {
             e.active = false;
             this.manna += 1;
             this.score += PTS_MANNA * this.multiplier;
-            const sx = this.cx + (e.x * this.FX) / CAM_D;
-            const sy = this.H * FEET - (e.y * this.FX) / CAM_D;
-            this.burst(sx, sy, 6, GOLD, 0.35);
+            const sx = this.cx + (e.x - this.camX) * this.k0;
+            const sy = this.H * FEET - e.y * this.k0;
+            this.burst(sx, sy, 6, this.pal.gold, 0.35, true);
+            this.spawnFlyer(sx, sy);
             if (this.time - this.lastCoinSfx > 0.09) {
               this.lastCoinSfx = this.time;
               sfx.playBonus();
@@ -972,17 +1215,128 @@ export class RunnerEngine {
         // Smash it.
         t.active = false;
         this.stoneActive = false;
-        const k = this.FX / (tz + CAM_D);
-        const sx = this.cx + t.x * k;
-        const sy = this.hy + this.G / (tz + CAM_D) - 0.4 * k;
-        this.burst(sx, sy, 22, SHARDS, Math.max(0.35, k / (this.FX / CAM_D)));
-        this.burst(sx, sy, 8, DUST, 0.5);
+        const k = this.FX / (tz + this.camD);
+        const sx = this.cx + (t.x - this.camX) * k;
+        const sy = this.hy + this.G / (tz + this.camD) - 0.4 * k;
+        this.burst(sx, sy, 22, this.pal.shards, Math.max(0.35, k / this.k0), false);
+        this.burst(sx, sy, 8, this.pal.dust, 0.5, false);
         this.score += 30;
         sfx.playBonus();
       }
     } else if (this.stoneZ > Z_SPAWN) {
       this.stoneActive = false;
     }
+  }
+
+  // ----- Effects -----
+
+  /** px per world unit at David's depth (independent of the FOV kick). */
+  private get k0() {
+    return this.W * LANE_PX;
+  }
+
+  private playerX() {
+    return this.cx + (this.px - this.camX) * this.k0;
+  }
+
+  /** Camera, ambience and decorative timers; runs in real time. */
+  private updateFx(dtReal: number, dt: number) {
+    this.fxTime += dtReal;
+    this.cloudX += dtReal * 4;
+    const spd = this.started ? this.speed : 7;
+    const sf = clamp((spd - SPEED_START) / (SPEED_MAX - SPEED_START), 0, 1);
+    // FOV kick: the camera pulls in (wider angle) as the pace rises.
+    const camD = CAM_D_NEAR + (CAM_D_FAST - CAM_D_NEAR) * sf;
+    this.setCamera(this.camD + (camD - this.camD) * (1 - Math.exp(-2 * dtReal)));
+    if (Math.abs(this.camD - this.fogCamD) > 0.03) this.bakeFog();
+    // Camera trails David sideways and rolls into the lane change.
+    this.camX += (this.px * 0.55 - this.camX) * (1 - Math.exp(-7 * dtReal));
+    this.roll += (-this.lean * 0.075 - this.roll) * (1 - Math.exp(-10 * dtReal));
+    this.zoom *= Math.exp(-3.2 * dtReal);
+    if (this.hitAnim > 0) this.hitAnim -= dt;
+
+    // Footstep dust on the two contact frames of the run cycle.
+    if (this.started && !this.over && this.dying <= 0 && this.py <= 0 && this.slide <= 0) {
+      const f = this.runFrame();
+      if (f !== this.lastStep && (f === 0 || f === 3)) this.footDust(f === 0 ? -1 : 1);
+      this.lastStep = f;
+    }
+
+    // Sand motes drift past in world space.
+    const travel = (this.started && this.dying <= 0 ? this.speed : this.dying > 0 ? 0 : 7) * dt;
+    for (let i = 0; i < MOTES; i++) {
+      const m = this.motes[i];
+      m.z -= travel + dt * 1.5;
+      m.x -= dt * 0.6 * m.s;
+      if (m.z < -1.5 || m.x < -6) {
+        m.z = rand(14, 32);
+        m.x = rand(-5, 6);
+        m.y = rand(0.05, 2.4);
+      }
+    }
+
+    // Speed lines stream out of the vanishing point.
+    for (let i = 0; i < SPEED_LINES; i++) {
+      const l = this.lines[i];
+      l.r += dt * l.v * (0.6 + spd * 0.06);
+      if (l.r > 1.3) {
+        l.r = rand(0.05, 0.35);
+        l.v = rand(0.7, 1.4);
+        // Keep them off the vertical band where David runs.
+        let a = rand(-0.95, 0.75);
+        if (Math.random() < 0.5) a = Math.PI - a;
+        l.a = a;
+      }
+    }
+
+    // Manna flying to the HUD counter.
+    for (let i = 0; i < FLYERS; i++) {
+      const f = this.flyers[i];
+      if (!f.active) continue;
+      f.t += dtReal / 0.5;
+      if (f.t >= 1) {
+        f.active = false;
+        continue;
+      }
+      const t = f.t;
+      const x = this.flyerX(f, t);
+      const y = this.flyerY(f, t);
+      if (Math.random() < 0.7) {
+        const s = this.W / 400;
+        this.spawnParticle(x, y, rand(-20, 20) * s, rand(-20, 20) * s, 0, rand(0.2, 0.35), rand(2, 4) * s, 0, true, pick(this.pal.gold));
+      }
+    }
+  }
+
+  private flyerX(f: Flyer, t: number) {
+    const cxp = f.x0 + (f.x1 - f.x0) * 0.2 - this.W * 0.1;
+    const u = 1 - t;
+    return u * u * f.x0 + 2 * u * t * cxp + t * t * f.x1;
+  }
+
+  private flyerY(f: Flyer, t: number) {
+    const cyp = Math.min(f.y0, f.y1) + (f.y0 - f.y1) * 0.1;
+    const u = 1 - t;
+    return u * u * f.y0 + 2 * u * t * cyp + t * t * f.y1;
+  }
+
+  private spawnFlyer(x: number, y: number) {
+    for (let i = 0; i < FLYERS; i++) {
+      const f = this.flyers[i];
+      if (f.active) continue;
+      f.active = true;
+      f.t = 0;
+      f.x0 = x;
+      f.y0 = y;
+      f.x1 = this.mannaTx;
+      f.y1 = this.mannaTy;
+      return;
+    }
+  }
+
+  private runFrame() {
+    const c = this.phase / (Math.PI * 2);
+    return (((c - Math.floor(c)) * 6) | 0) % 6;
   }
 
   // ----- Particles -----
@@ -995,7 +1349,9 @@ export class RunnerEngine {
     g: number,
     life: number,
     size: number,
-    color: string,
+    grow: number,
+    add: boolean,
+    spr: HTMLCanvasElement,
   ) {
     for (let i = 0; i < PARTICLE_POOL; i++) {
       const p = this.parts[i];
@@ -1009,12 +1365,21 @@ export class RunnerEngine {
       p.life = life;
       p.max = life;
       p.size = size;
-      p.color = color;
+      p.grow = grow;
+      p.add = add;
+      p.spr = spr;
       return;
     }
   }
 
-  private burst(x: number, y: number, n: number, palette: readonly string[], scale: number) {
+  private burst(
+    x: number,
+    y: number,
+    n: number,
+    palette: readonly HTMLCanvasElement[],
+    scale: number,
+    add: boolean,
+  ) {
     const s = this.W / 400;
     for (let i = 0; i < n; i++) {
       const a = Math.random() * Math.PI * 2;
@@ -1027,6 +1392,8 @@ export class RunnerEngine {
         520 * s,
         rand(0.45, 0.9),
         rand(2.5, 6) * s * (0.6 + scale * 0.6),
+        0,
+        add,
         pick(palette),
       );
     }
@@ -1034,18 +1401,40 @@ export class RunnerEngine {
 
   private spawnDust(n: number) {
     const s = this.W / 400;
-    const x = this.cx + (this.px * this.FX) / CAM_D;
+    const x = this.playerX();
     const y = this.H * FEET;
     for (let i = 0; i < n; i++) {
       this.spawnParticle(
-        x + rand(-14, 14) * s,
+        x + rand(-16, 16) * s,
+        y - rand(0, 6) * s,
+        rand(-90, 90) * s,
+        rand(-50, 10) * s,
+        260 * s,
+        rand(0.35, 0.6),
+        rand(4, 8) * s,
+        18 * s,
+        false,
+        pick(this.pal.dust),
+      );
+    }
+  }
+
+  private footDust(side: number) {
+    const s = this.W / 400;
+    const x = this.playerX() + side * 9 * s;
+    const y = this.H * FEET - 2 * s;
+    for (let i = 0; i < 2; i++) {
+      this.spawnParticle(
+        x + rand(-5, 5) * s,
         y,
-        rand(-70, 70) * s,
-        rand(-60, -10) * s,
-        90 * s,
-        rand(0.3, 0.55),
-        rand(3, 7) * s,
-        pick(DUST),
+        (side * rand(10, 40) + rand(-15, 15)) * s,
+        rand(-40, -10) * s,
+        200 * s,
+        rand(0.3, 0.45),
+        rand(3, 5) * s,
+        14 * s,
+        false,
+        pick(this.pal.dust),
       );
     }
   }
@@ -1062,47 +1451,451 @@ export class RunnerEngine {
       p.vy += p.g * dt;
       p.x += p.vx * dt;
       p.y += p.vy * dt;
+      p.size += p.grow * dt;
     }
+  }
+
+  // ----- Baking (load / resize time only) -----
+
+  private fogSilhouette(im: CanvasImageSource, w: number, h: number) {
+    // Half resolution is plenty: fog only matters on far, small sprites.
+    const c = makeCanvas(w / 2, h / 2);
+    const g = ctx2d(c);
+    g.drawImage(im, 0, 0, c.width, c.height);
+    g.globalCompositeOperation = "source-in";
+    g.fillStyle = HAZE;
+    g.fillRect(0, 0, c.width, c.height);
+    return c;
+  }
+
+  private buildGround() {
+    const gw = GROUND_X * 2 * PPU;
+    const gh = Math.round(PERIOD * PPU);
+    const c = makeCanvas(gw, gh);
+    const g = ctx2d(c);
+    g.imageSmoothingQuality = "high";
+    const X = (x: number) => (x + GROUND_X) * PPU;
+    // Sand everywhere, one seamless tile per period.
+    for (let x = 0; x < gw; x += gh) g.drawImage(this.img.sand, x, 0, gh, gh);
+    // Road slabs.
+    const r0 = X(-ROAD_HALF);
+    const rw = ROAD_HALF * 2 * PPU;
+    g.drawImage(this.img.road, r0, 0, rw, gh);
+    // Worn lanes: a faint darker, smoother track down each lane.
+    for (let l = -1; l <= 1; l++) {
+      const lg = g.createLinearGradient(X(l - 0.32), 0, X(l + 0.32), 0);
+      lg.addColorStop(0, "rgba(110, 62, 24, 0)");
+      lg.addColorStop(0.5, "rgba(110, 62, 24, 0.13)");
+      lg.addColorStop(1, "rgba(110, 62, 24, 0)");
+      g.fillStyle = lg;
+      g.fillRect(X(l - 0.32), 0, 0.64 * PPU, gh);
+    }
+    // Carved lane grooves.
+    for (let s = -1; s <= 1; s += 2) {
+      const x = X(s * 0.5);
+      g.fillStyle = "rgba(90, 48, 18, 0.32)";
+      g.fillRect(x - 2.5, 0, 5, gh);
+      g.fillStyle = "rgba(255, 236, 196, 0.22)";
+      g.fillRect(x + 2.5, 0, 2.5, gh);
+    }
+    // Curbs: raised stone edging with joints.
+    const cw = 0.18 * PPU;
+    for (let s = -1; s <= 1; s += 2) {
+      const x0 = s < 0 ? X(-ROAD_HALF) - cw : X(ROAD_HALF);
+      // Soft shadow cast on the sand outside.
+      const sh = g.createLinearGradient(s < 0 ? x0 : x0 + cw, 0, s < 0 ? x0 - 0.4 * PPU : x0 + cw + 0.4 * PPU, 0);
+      sh.addColorStop(0, "rgba(80, 40, 12, 0.32)");
+      sh.addColorStop(1, "rgba(80, 40, 12, 0)");
+      g.fillStyle = sh;
+      g.fillRect(s < 0 ? x0 - 0.4 * PPU : x0 + cw, 0, 0.4 * PPU, gh);
+      const cg = g.createLinearGradient(x0, 0, x0 + cw, 0);
+      if (s < 0) {
+        cg.addColorStop(0, "#8f5d2e");
+        cg.addColorStop(0.55, "#d9a764");
+        cg.addColorStop(1, "#f4d39a");
+      } else {
+        cg.addColorStop(0, "#f4d39a");
+        cg.addColorStop(0.45, "#d9a764");
+        cg.addColorStop(1, "#8f5d2e");
+      }
+      g.fillStyle = cg;
+      g.fillRect(x0, 0, cw, gh);
+      g.fillStyle = "rgba(70, 36, 12, 0.5)";
+      for (let j = 0; j < 6; j++) g.fillRect(x0, (j * gh) / 6, cw, 3);
+      // Inner shadow line on the road side.
+      g.fillStyle = "rgba(70, 36, 12, 0.35)";
+      g.fillRect(s < 0 ? x0 + cw : x0 - 4, 0, 4, gh);
+    }
+    // Wind-blown sand drifting over the road edges (wrapped vertically).
+    const rnd = seeded(7);
+    for (let i = 0; i < 46; i++) {
+      const edge = rnd() < 0.85;
+      const side = rnd() < 0.5 ? -1 : 1;
+      const x = edge ? side * (ROAD_HALF + rand2(rnd, -0.35, 0.15)) : rand2(rnd, -1.4, 1.4);
+      const y = rnd() * gh;
+      const rx = rand2(rnd, 0.12, edge ? 0.42 : 0.22) * PPU;
+      const ry = rx * rand2(rnd, 0.35, 0.8);
+      const a = edge ? rand2(rnd, 0.35, 0.75) : rand2(rnd, 0.15, 0.35);
+      for (let w = -1; w <= 1; w++) {
+        g.save();
+        g.translate(X(x), y + w * gh);
+        g.scale(1, ry / rx);
+        const rg = g.createRadialGradient(0, 0, 0, 0, 0, rx);
+        rg.addColorStop(0, `rgba(232, 186, 120, ${a})`);
+        rg.addColorStop(0.6, `rgba(232, 186, 120, ${a * 0.55})`);
+        rg.addColorStop(1, "rgba(232, 186, 120, 0)");
+        g.fillStyle = rg;
+        g.fillRect(-rx, -rx, rx * 2, rx * 2);
+        g.restore();
+      }
+    }
+    // Fade the outer edges into the static far sand underneath.
+    g.globalCompositeOperation = "destination-out";
+    for (let s = -1; s <= 1; s += 2) {
+      const a = s < 0 ? 0 : gw;
+      const b = s < 0 ? 1.3 * PPU : gw - 1.3 * PPU;
+      const fg = g.createLinearGradient(a, 0, b, 0);
+      fg.addColorStop(0, "rgba(0,0,0,1)");
+      fg.addColorStop(1, "rgba(0,0,0,0)");
+      g.fillStyle = fg;
+      g.fillRect(Math.min(a, b), 0, 1.3 * PPU, gh);
+    }
+    g.globalCompositeOperation = "source-over";
+    this.ground = this.mips(c, GROUND_MIPS);
+    const sand = makeCanvas(gh, gh);
+    const sg = ctx2d(sand);
+    sg.drawImage(this.img.sand, 0, 0, gh, gh);
+    this.sandMips = this.mips(sand, GROUND_MIPS);
+
+    function rand2(r: () => number, lo: number, hi: number) {
+      return lo + r() * (hi - lo);
+    }
+  }
+
+  private mips(base: HTMLCanvasElement, n: number) {
+    const out = [base];
+    for (let i = 1; i < n; i++) {
+      const p = out[i - 1];
+      const c = makeCanvas(p.width / 2, p.height / 2);
+      const g = ctx2d(c);
+      g.imageSmoothingQuality = "high";
+      g.drawImage(p, 0, 0, c.width, c.height);
+      out.push(c);
+    }
+    return out;
+  }
+
+  private bakeShadow() {
+    const c = makeCanvas(128, 64);
+    const g = ctx2d(c);
+    g.translate(64, 32);
+    g.scale(1, 0.5);
+    const rg = g.createRadialGradient(0, 0, 0, 0, 0, 62);
+    rg.addColorStop(0, "rgba(64, 30, 8, 0.62)");
+    rg.addColorStop(0.45, "rgba(64, 30, 8, 0.42)");
+    rg.addColorStop(1, "rgba(64, 30, 8, 0)");
+    g.fillStyle = rg;
+    g.fillRect(-64, -64, 128, 128);
+    return c;
+  }
+
+  private bakeGlow(size: number, rgb: string) {
+    const c = makeCanvas(size, size);
+    const g = ctx2d(c);
+    const r = size / 2;
+    const rg = g.createRadialGradient(r, r, 0, r, r, r);
+    rg.addColorStop(0, `rgba(${rgb}, 0.9)`);
+    rg.addColorStop(0.3, `rgba(${rgb}, 0.45)`);
+    rg.addColorStop(1, `rgba(${rgb}, 0)`);
+    g.fillStyle = rg;
+    g.fillRect(0, 0, size, size);
+    return c;
+  }
+
+  private bakeDot(color: string, size: number, core: number) {
+    const c = makeCanvas(size, size);
+    const g = ctx2d(c);
+    const r = size / 2;
+    const rg = g.createRadialGradient(r, r, 0, r, r, r);
+    rg.addColorStop(0, color);
+    rg.addColorStop(core, color);
+    rg.addColorStop(1, "rgba(255,255,255,0)");
+    g.fillStyle = rg;
+    g.beginPath();
+    g.arc(r, r, r, 0, Math.PI * 2);
+    g.fill();
+    // Soften the outer ring by redrawing with transparency to the edge colour.
+    g.globalCompositeOperation = "destination-in";
+    const mg = g.createRadialGradient(r, r, r * core, r, r, r);
+    mg.addColorStop(0, "rgba(0,0,0,1)");
+    mg.addColorStop(1, "rgba(0,0,0,0)");
+    g.fillStyle = mg;
+    g.fillRect(0, 0, size, size);
+    return c;
+  }
+
+  private bakeSpark() {
+    const c = makeCanvas(64, 64);
+    const g = ctx2d(c);
+    g.translate(32, 32);
+    const rg = g.createRadialGradient(0, 0, 0, 0, 0, 32);
+    rg.addColorStop(0, "rgba(255, 252, 230, 1)");
+    rg.addColorStop(0.15, "rgba(255, 236, 160, 0.8)");
+    rg.addColorStop(1, "rgba(255, 220, 120, 0)");
+    g.fillStyle = rg;
+    for (let i = 0; i < 2; i++) {
+      g.beginPath();
+      g.moveTo(0, -32);
+      g.quadraticCurveTo(3, -3, 32, 0);
+      g.quadraticCurveTo(3, 3, 0, 32);
+      g.quadraticCurveTo(-3, 3, -32, 0);
+      g.quadraticCurveTo(-3, -3, 0, -32);
+      g.fill();
+      g.rotate(Math.PI / 4);
+      g.scale(0.55, 0.55);
+    }
+    return c;
+  }
+
+  private bakeRays() {
+    const s = 256;
+    const c = makeCanvas(s, s);
+    const g = ctx2d(c);
+    g.translate(s / 2, s / 2);
+    g.fillStyle = "rgba(255, 228, 140, 1)";
+    const n = 14;
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2;
+      const wdt = i % 2 ? 0.07 : 0.12;
+      g.beginPath();
+      g.moveTo(0, 0);
+      g.lineTo(Math.cos(a - wdt) * s, Math.sin(a - wdt) * s);
+      g.lineTo(Math.cos(a + wdt) * s, Math.sin(a + wdt) * s);
+      g.closePath();
+      g.fill();
+    }
+    g.globalCompositeOperation = "destination-in";
+    const rg = g.createRadialGradient(0, 0, 0, 0, 0, s / 2);
+    rg.addColorStop(0, "rgba(0,0,0,0.9)");
+    rg.addColorStop(0.25, "rgba(0,0,0,0.55)");
+    rg.addColorStop(1, "rgba(0,0,0,0)");
+    g.fillStyle = rg;
+    g.fillRect(-s / 2, -s / 2, s, s);
+    return c;
+  }
+
+  /** Screen-sized layers: sky, backdrops, far sand, fog, vignettes. */
+  private bakeScreenLayers() {
+    const { W, H, hy } = this;
+    const dpr = this.dpr;
+    // Sky gradient with the sun glow (half resolution: it is all soft).
+    {
+      const c = makeCanvas((W + MARGIN * 2) * 0.5, (hy + MARGIN + 8) * 0.5);
+      const g = ctx2d(c);
+      g.scale(0.5, 0.5);
+      g.translate(MARGIN, MARGIN);
+      const sg = g.createLinearGradient(0, -MARGIN, 0, hy + 8);
+      sg.addColorStop(0, "#5f90c4");
+      sg.addColorStop(0.38, "#9fc0d6");
+      sg.addColorStop(0.72, "#ecd6ae");
+      sg.addColorStop(1, "#f7e0b4");
+      g.fillStyle = sg;
+      g.fillRect(-MARGIN, -MARGIN, W + MARGIN * 2, hy + MARGIN + 8);
+      const sx = W * 0.72;
+      const sy = hy - H * 0.19;
+      const sun = g.createRadialGradient(sx, sy, 0, sx, sy, W * 0.62);
+      sun.addColorStop(0, "rgba(255, 252, 236, 1)");
+      sun.addColorStop(0.05, "rgba(255, 246, 214, 0.95)");
+      sun.addColorStop(0.18, "rgba(255, 226, 160, 0.55)");
+      sun.addColorStop(0.5, "rgba(255, 206, 140, 0.18)");
+      sun.addColorStop(1, "rgba(255, 206, 140, 0)");
+      g.fillStyle = sun;
+      g.fillRect(-MARGIN, -MARGIN, W + MARGIN * 2, hy + MARGIN + 8);
+      this.skyC = c;
+    }
+    // Backdrops with aerial haze baked in.
+    const backdrop = (im: HTMLImageElement, wFrac: number, haze: number) => {
+      const w = (W + MARGIN * 2) * wFrac;
+      const h = (w * (im.naturalHeight || 1)) / (im.naturalWidth || 1);
+      const c = makeCanvas(w * dpr, h * dpr);
+      const g = ctx2d(c);
+      g.imageSmoothingQuality = "high";
+      g.drawImage(im, 0, 0, c.width, c.height);
+      g.globalCompositeOperation = "source-atop";
+      const hg = g.createLinearGradient(0, 0, 0, c.height);
+      hg.addColorStop(0, `rgba(243, 220, 176, ${haze * 0.6})`);
+      hg.addColorStop(1, `rgba(243, 220, 176, ${haze})`);
+      g.fillStyle = hg;
+      g.fillRect(0, 0, c.width, c.height);
+      return c;
+    };
+    this.farC = backdrop(this.img.far, 1.45, 0.42);
+    this.midC = backdrop(this.img.mid, 1.18, 0.12);
+
+    // Static sand in perspective for the far sides beyond the moving ground.
+    {
+      const yTop = hy;
+      const yBot = hy + H * 0.2;
+      const c = makeCanvas(W + MARGIN * 2, yBot - yTop);
+      const g = ctx2d(c);
+      g.fillStyle = "#e7bb7c";
+      g.fillRect(0, 0, c.width, c.height);
+      const camD = CAM_D_NEAR;
+      const G = (H * FEET - hy) * camD;
+      const FX = W * LANE_PX * camD;
+      for (let y = 0; y < c.height; y += STRIP) {
+        const zc = G / (y + STRIP * 0.5 + 0.5);
+        const k = FX / zc;
+        const tile = PERIOD * k;
+        if (tile < 1) continue;
+        const ratio = PPU / k;
+        const L = ratio <= 1.5 ? 0 : ratio <= 3 ? 1 : ratio <= 6 ? 2 : ratio <= 12 ? 3 : 4;
+        const m = this.sandMips[L];
+        const z1 = G / (y + STRIP) - camD;
+        const z2 = G / Math.max(0.5, y) - camD;
+        let mn = z1 % PERIOD;
+        if (mn < 0) mn += PERIOD;
+        const mp = m.height / PERIOD;
+        const vb = (PERIOD - mn) * mp;
+        const span = Math.min(m.height, (z2 - z1) * mp);
+        const vt = Math.max(0, vb - span);
+        if (vb - vt < 0.01) continue;
+        const x0 = W / 2 + MARGIN - Math.ceil((W / 2 + MARGIN) / tile) * tile;
+        for (let x = x0; x < c.width; x += tile) g.drawImage(m, 0, vt, m.width, vb - vt, x, y, tile + 0.5, STRIP + 0.5);
+      }
+      this.farSand = c;
+      this.farSandTop = yTop;
+    }
+
+    // Vignette with a slightly darker top for HUD legibility.
+    {
+      const c = makeCanvas(W * 0.5, H * 0.5);
+      const g = ctx2d(c);
+      g.scale(0.5, 0.5);
+      const d = Math.hypot(W, H) * 0.5;
+      const vg = g.createRadialGradient(W / 2, H * 0.56, d * 0.42, W / 2, H * 0.56, d * 1.02);
+      vg.addColorStop(0, "rgba(60, 26, 6, 0)");
+      vg.addColorStop(1, "rgba(60, 26, 6, 0.5)");
+      g.fillStyle = vg;
+      g.fillRect(0, 0, W, H);
+      const tg = g.createLinearGradient(0, 0, 0, H * 0.16);
+      tg.addColorStop(0, "rgba(40, 20, 6, 0.28)");
+      tg.addColorStop(1, "rgba(40, 20, 6, 0)");
+      g.fillStyle = tg;
+      g.fillRect(0, 0, W, H * 0.16);
+      this.vignette = c;
+    }
+    {
+      const c = makeCanvas(W * 0.5, H * 0.5);
+      const g = ctx2d(c);
+      g.scale(0.5, 0.5);
+      const d = Math.hypot(W, H) * 0.5;
+      const vg = g.createRadialGradient(W / 2, H / 2, d * 0.3, W / 2, H / 2, d);
+      vg.addColorStop(0, "rgba(200, 24, 12, 0)");
+      vg.addColorStop(1, "rgba(200, 24, 12, 0.9)");
+      g.fillStyle = vg;
+      g.fillRect(0, 0, W, H);
+      this.redVig = c;
+    }
+    this.fogCamD = -1;
+    this.bakeFog();
+  }
+
+  /** Haze over the horizon band; matches fogAt() for the current camera. */
+  private bakeFog() {
+    const { H, hy, G, camD } = this;
+    const top = Math.floor(hy - H * 0.09);
+    const bot = Math.ceil(hy + H * 0.2);
+    const n = bot - top;
+    if (!this.fogData || this.fogData.height !== n) {
+      this.fogC = makeCanvas(1, n);
+      this.fogData = ctx2d(this.fogC).createImageData(1, n);
+    }
+    const d = this.fogData.data;
+    for (let i = 0; i < n; i++) {
+      const y = top + i + 0.5;
+      let a: number;
+      if (y < hy) a = FOG_MAX * smooth(top, hy, y) ** 1.6;
+      else a = Math.max(fogAt(G / (y - hy) - camD), FOG_MAX * (1 - smooth(hy, hy + 6, y)));
+      d[i * 4] = 243;
+      d[i * 4 + 1] = 220;
+      d[i * 4 + 2] = 176;
+      d[i * 4 + 3] = Math.round(clamp(a, 0, 1) * 255);
+    }
+    ctx2d(this.fogC).putImageData(this.fogData, 0, 0);
+    this.fogTop = top;
+    this.fogCamD = camD;
   }
 
   // ----- Labels -----
 
   private drawLabel(i: number, text: string) {
-    const c = this.labels[i];
+    const c = this.labels[i].src as HTMLCanvasElement;
     const g = c.getContext("2d");
     if (!g) return;
     const w = c.width;
     const h = c.height;
     g.clearRect(0, 0, w, h);
-    const r = 30;
-    g.beginPath();
-    g.moveTo(r + 4, 4);
-    g.arcTo(w - 4, 4, w - 4, h - 4, r);
-    g.arcTo(w - 4, h - 4, 4, h - 4, r);
-    g.arcTo(4, h - 4, 4, 4, r);
-    g.arcTo(4, 4, w - 4, 4, r);
-    g.closePath();
-    const grad = g.createLinearGradient(0, 0, 0, h);
-    grad.addColorStop(0, "#fff6da");
-    grad.addColorStop(1, "#f1d596");
-    g.fillStyle = grad;
-    g.fill();
-    g.lineWidth = 7;
-    g.strokeStyle = "#7a4a1c";
-    g.stroke();
-    g.fillStyle = "#3a220c";
+    g.drawImage(this.img.banner, 0, 0, w, h);
+    g.fillStyle = "#3b1f08";
     g.textAlign = "center";
     g.textBaseline = "middle";
     g.direction = isRtl(this.lang) ? "rtl" : "ltr";
-    let size = 76;
     const font = (px: number) =>
-      `800 ${px}px system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif`;
-    g.font = font(size);
-    while (size > 26 && g.measureText(text).width > w - 44) {
-      size -= 4;
+      `800 ${px}px system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Noto Sans JP", "Noto Sans KR", "Noto Sans Arabic", sans-serif`;
+    const maxW = w * 0.7;
+    const maxH = h * 0.58;
+    const fit = (s: string, start: number) => {
+      let size = start;
       g.font = font(size);
+      while (size > 20 && g.measureText(s).width > maxW) {
+        size -= 2;
+        g.font = font(size);
+      }
+      return size;
+    };
+    const one = fit(text, Math.round(maxH * 0.78));
+    // Long answers wrap onto two lines when that keeps the type bigger.
+    let lines: [string, string] | null = null;
+    let two = 0;
+    if (one < maxH * 0.5 && text.length > 3) {
+      const sp = text.split(" ");
+      let a = "";
+      let b = "";
+      if (sp.length > 1) {
+        let best = Infinity;
+        for (let j = 1; j < sp.length; j++) {
+          const l1 = sp.slice(0, j).join(" ");
+          const l2 = sp.slice(j).join(" ");
+          const d = Math.abs(l1.length - l2.length);
+          if (d < best) {
+            best = d;
+            a = l1;
+            b = l2;
+          }
+        }
+      } else {
+        const m = Math.ceil(text.length / 2);
+        a = text.slice(0, m);
+        b = text.slice(m);
+      }
+      two = Math.min(fit(a, Math.round(maxH * 0.44)), fit(b, Math.round(maxH * 0.44)));
+      if (two > one) lines = [a, b];
     }
-    g.fillText(text, w / 2, h / 2 + 3, w - 40);
+    const cy = h * 0.5 + 2;
+    g.shadowColor = "rgba(255, 246, 220, 0.9)";
+    g.shadowBlur = 0;
+    g.shadowOffsetY = 2;
+    if (lines) {
+      g.font = font(two);
+      g.fillText(lines[0], w / 2, cy - two * 0.56, maxW);
+      g.fillText(lines[1], w / 2, cy + two * 0.56, maxW);
+    } else {
+      g.font = font(one);
+      g.fillText(text, w / 2, cy, maxW);
+    }
+    g.shadowColor = "transparent";
+    g.shadowOffsetY = 0;
   }
 
   // ----- Render -----
@@ -1112,96 +1905,145 @@ export class RunnerEngine {
     const { W, H, dpr } = this;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    ctx.imageSmoothingEnabled = true;
+    // Camera: shake, zoom kick and roll around a point just above David.
     if (this.shake > 0) {
       ctx.translate((Math.random() - 0.5) * this.shake, (Math.random() - 0.5) * this.shake);
     }
+    const pvx = this.cx;
+    const pvy = H * 0.62;
+    ctx.translate(pvx, pvy);
+    if (this.roll !== 0) ctx.rotate(this.roll);
+    const z = 1 + this.zoom;
+    ctx.scale(z, z);
+    ctx.translate(-pvx, -pvy);
+
     this.drawSky();
     this.drawGround();
     this.drawWorld();
+    this.drawMotes();
     this.drawParticles();
+    this.drawSpeedLines();
 
+    // Screen-space overlays.
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.drawFlyers();
     if (this.goldFlash > 0) {
-      ctx.globalAlpha = this.goldFlash * 0.55;
-      ctx.fillStyle = "#ffd75e";
-      ctx.fillRect(0, 0, W, H);
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = this.goldFlash * 0.22;
+      ctx.drawImage(this.glowImg, -W * 0.5, H * 0.1, W * 2, H * 1.2);
+      ctx.globalCompositeOperation = "source-over";
     }
-    if (this.redFlash > 0) {
-      ctx.globalAlpha = this.redFlash * 0.6;
-      ctx.fillStyle = "#c0281c";
-      ctx.fillRect(0, 0, W, H);
+    ctx.globalAlpha = 1;
+    if (this.vignette) ctx.drawImage(this.vignette, 0, 0, W, H);
+    if (this.redFlash > 0 && this.redVig) {
+      ctx.globalAlpha = clamp(this.redFlash * 2.2, 0, 1);
+      ctx.drawImage(this.redVig, 0, 0, W, H);
     }
     ctx.globalAlpha = 1;
   }
 
   private drawSky() {
     const ctx = this.ctx;
-    const sky = this.img.sky;
-    const iw = sky.naturalWidth || 1;
-    const ih = sky.naturalHeight || 1;
-    const horizonFrac = 0.86; // where the horizon sits inside the backdrop
-    const scale = Math.max((this.W * 1.12) / iw, (this.hy + 4) / (ih * horizonFrac));
-    const dw = iw * scale;
-    const dh = ih * scale;
-    const x = (this.W - dw) / 2 - this.px * this.W * 0.03;
-    ctx.drawImage(sky, x, this.hy + 2 - dh * horizonFrac, dw, dh);
+    const { W, hy } = this;
+    if (this.skyC) ctx.drawImage(this.skyC, -MARGIN, -MARGIN, W + MARGIN * 2, hy + MARGIN + 8);
+
+    // Clouds drift; alternate tiles are mirrored so the seams always match.
+    const cl = this.img.clouds;
+    const cw = W * 1.5;
+    const ch = (cw * (cl.naturalHeight || 1)) / (cl.naturalWidth || 1);
+    const period = cw * 2;
+    const off = this.cloudX % period;
+    const cy = -MARGIN * 0.6;
+    ctx.globalAlpha = 0.92;
+    for (let i = 0; i < 4; i++) {
+      const x = -MARGIN - off + i * cw;
+      if (x > W + MARGIN) break;
+      if (x + cw < -MARGIN) continue;
+      if (i % 2 === 0) {
+        ctx.drawImage(cl, x, cy, cw, ch);
+      } else {
+        ctx.save();
+        ctx.translate(x + cw, cy);
+        ctx.scale(-1, 1);
+        ctx.drawImage(cl, 0, 0, cw, ch);
+        ctx.restore();
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // Parallax backdrops: far pyramids barely move, mid dunes a little more.
+    const far = this.farC;
+    const mid = this.midC;
+    if (far) {
+      const fw = far.width / this.dpr;
+      const fh = far.height / this.dpr;
+      ctx.drawImage(far, (W - fw) / 2 - this.camX * 5, hy - fh - this.H * 0.035, fw, fh);
+    }
+    // Sun bloom spills over the far skyline.
+    ctx.globalCompositeOperation = "lighter";
+    ctx.globalAlpha = 0.35;
+    const sx = W * 0.72;
+    const sy = hy - this.H * 0.19;
+    ctx.drawImage(this.glowImg, sx - W * 0.45, sy - W * 0.45, W * 0.9, W * 0.9);
+    ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 1;
+    if (mid) {
+      const mw = mid.width / this.dpr;
+      const mh = mid.height / this.dpr;
+      ctx.drawImage(mid, (W - mw) / 2 - this.camX * 12, hy - mh + 3, mw, mh);
+    }
   }
 
   private drawGround() {
     const ctx = this.ctx;
-    const { W, H, hy, G, FX, cx } = this;
-    // Sand beyond the road.
-    const sand = ctx.createLinearGradient(0, hy, 0, H);
-    sand.addColorStop(0, "#f3d79f");
-    sand.addColorStop(1, "#d9a35c");
-    ctx.fillStyle = sand;
-    ctx.fillRect(0, hy, W, H - hy);
+    const { W, H, hy, G, FX, cx, camD } = this;
+    // Far sand base: static, under the moving ground's faded edges.
+    ctx.fillStyle = "#e3b574";
+    ctx.fillRect(-MARGIN, hy, W + MARGIN * 2, H - hy + MARGIN);
+    if (this.farSand) ctx.drawImage(this.farSand, -MARGIN, this.farSandTop);
 
-    // Road: one texture row per strip, scaled to the road width at that depth.
-    const road = this.img.road;
-    const tw = road.naturalWidth || 1;
-    const th = road.naturalHeight || 1;
-    const texPerUnit = tw / (ROAD_HALF * 2);
-    const stripH = 2;
-    for (let y = hy + 1; y < H; y += stripH) {
-      const zc = G / (y - hy + stripH * 0.5); // z + CAM_D
-      const half = (ROAD_HALF * FX) / zc;
-      let v = ((zc - CAM_D + this.dist) * texPerUnit) % th;
-      if (v < 0) v += th;
-      // Texture rows increase downwards while z increases upwards.
-      const row = th - 1 - (v | 0);
-      ctx.drawImage(road, 0, row, tw, 1, cx - half, y, half * 2, stripH + 0.6);
+    const yStart = hy + G / (Z_FAR + camD);
+    const yEnd = H + MARGIN;
+    const dist = this.dist;
+    const dpr = this.dpr;
+    const camX = this.camX;
+    // 2px strips near the horizon, 1px lower down where the road edges would stair-step.
+    const fine = hy + H * 0.12;
+    for (let y = yStart, st = STRIP; y < yEnd; y += st) {
+      st = y < fine ? STRIP : 1;
+      const y2 = y + st;
+      const zcFar = G / (y - hy);
+      const zcNear = G / (y2 - hy);
+      const k = FX / (G / (y + st * 0.5 - hy));
+      const ratio = PPU / (k * dpr);
+      const L = ratio <= 1.4 ? 0 : ratio <= 2.8 ? 1 : ratio <= 5.6 ? 2 : ratio <= 11 ? 3 : 4;
+      const m = this.ground[L];
+      const mp = m.height / PERIOD; // source rows per world unit at this mip
+      const zNear = dist + zcNear - camD;
+      let mn = zNear % PERIOD;
+      if (mn < 0) mn += PERIOD;
+      const vb = (PERIOD - mn) * mp;
+      let span = (zcFar - zcNear) * mp;
+      if (span > m.height) span = m.height;
+      const vt = vb - span;
+      const dx = cx + (-GROUND_X - camX) * k;
+      const dw = GROUND_X * 2 * k;
+      if (vt >= 0) {
+        ctx.drawImage(m, 0, vt, m.width, span, dx, y, dw, st + 0.5);
+      } else {
+        // The strip straddles the texture wrap: draw it in two parts.
+        const frac = vb / span;
+        const ym = y + st * (1 - frac);
+        if (vb > 0.01) ctx.drawImage(m, 0, 0, m.width, vb, dx, ym, dw, y2 - ym + 0.5);
+        if (-vt > 0.01) ctx.drawImage(m, 0, m.height + vt, m.width, -vt, dx, y, dw, ym - y + 0.5);
+      }
     }
 
-    // Curbs and lane lines converge on the vanishing point (cx, hy).
-    const bottomZc = G / (H - hy);
-    const k = FX / bottomZc;
-    ctx.fillStyle = "rgba(120, 72, 30, 0.55)";
-    for (let s = -1; s <= 1; s += 2) {
-      ctx.beginPath();
-      ctx.moveTo(cx, hy);
-      ctx.lineTo(cx + s * ROAD_HALF * k, H);
-      ctx.lineTo(cx + s * (ROAD_HALF + 0.1) * k, H);
-      ctx.closePath();
-      ctx.fill();
-    }
-    ctx.strokeStyle = "rgba(255, 245, 215, 0.35)";
-    ctx.lineWidth = Math.max(1.5, W * 0.006);
-    ctx.beginPath();
-    for (let s = -1; s <= 1; s += 2) {
-      ctx.moveTo(cx, hy);
-      ctx.lineTo(cx + s * 0.5 * k, H);
-    }
-    ctx.stroke();
-
-    // Heat haze at the horizon hides the pop-in.
-    const haze = ctx.createLinearGradient(0, hy - 6, 0, hy + H * 0.1);
-    haze.addColorStop(0, "rgba(255, 228, 184, 0.95)");
-    haze.addColorStop(1, "rgba(255, 228, 184, 0)");
-    ctx.fillStyle = haze;
-    ctx.fillRect(0, hy - 6, W, H * 0.1 + 6);
+    // Horizon haze hides the spawn line and gives depth.
+    ctx.drawImage(this.fogC, -MARGIN, this.fogTop, W + MARGIN * 2, this.fogC.height);
   }
-
-  private sortByDepth = (a: Ent, b: Ent) => b.pos - a.pos;
 
   private drawWorld() {
     const list = this.drawList;
@@ -1210,7 +2052,17 @@ export class RunnerEngine {
       const e = this.ents[i];
       if (e.active && e.pos - this.dist < Z_SPAWN + 4) list.push(e);
     }
-    list.sort(this.sortByDepth);
+    // Insertion sort, far to near: the list is nearly sorted frame to frame
+    // and this does not allocate.
+    for (let i = 1; i < list.length; i++) {
+      const e = list[i];
+      let j = i - 1;
+      while (j >= 0 && list[j].pos < e.pos) {
+        list[j + 1] = list[j];
+        j--;
+      }
+      list[j + 1] = e;
+    }
     let playerDrawn = false;
     let stoneDrawn = !this.stoneActive;
     for (let i = 0; i < list.length; i++) {
@@ -1231,67 +2083,124 @@ export class RunnerEngine {
   }
 
   private drawEnt(e: Ent, z: number) {
-    const img = e.img;
-    if (!img) return;
-    const zc = z + CAM_D;
+    const spr = e.spr;
+    if (!spr) return;
+    const zc = z + this.camD;
     if (zc < 0.35) return;
     const ctx = this.ctx;
     const k = this.FX / zc;
-    const sx = this.cx + e.x * k;
+    let sx = this.cx + (e.x - this.camX) * k;
     const groundY = this.hy + this.G / zc;
     const w = e.w * k;
-    const aspect = (img.naturalHeight || 1) / (img.naturalWidth || 1);
-    const h = (e.h > 0 ? e.h : e.w * aspect) * k;
-    let alpha = clamp((Z_SPAWN - z) / 8, 0, 1);
+    const h = (e.h > 0 ? e.h : (e.w * spr.h) / spr.w) * k;
+    if (sx + w < -MARGIN || sx - w > this.W + MARGIN) return;
+    let alpha = 1;
     if (z < 0) alpha *= clamp(1 + z / 1.6, 0, 1);
+    if (z > Z_SPAWN - 4) alpha *= clamp((Z_SPAWN + 4 - z) / 8, 0, 1); // fade in out of the haze
     if (e.hit) alpha *= e.kind === Kind.Gate ? clamp(1 - e.t * 2.5, 0, 1) : 0.45;
     if (alpha <= 0.01) return;
-    ctx.globalAlpha = alpha;
+    const fog = fogAt(z);
 
     if (e.kind === Kind.Manna) {
-      const bob = Math.sin(this.time * 5 + e.pos) * 0.06;
-      const spin = 0.75 + 0.25 * Math.cos(this.time * 4 + e.pos * 0.7);
-      const y = groundY - (e.y + bob) * k;
-      ctx.drawImage(img, sx - (w * spin) / 2, y - h / 2, w * spin, h);
+      const bob = Math.sin(this.fxTime * 5 + e.pos) * 0.06;
+      const spin = 0.72 + 0.28 * Math.cos(this.fxTime * 4 + e.pos * 0.7);
+      let y = groundY - (e.y + bob) * k;
+      // Magnet: manna about to be collected is pulled into David.
+      if (!e.resolved && z < 3.2 && Math.abs(this.px - e.x) < 0.55 && Math.abs(this.py + 0.45 - e.y) < 0.85) {
+        const m = (1 - z / 3.2) ** 2;
+        const tx = this.playerX();
+        const ty = this.H * FEET - (this.py + 0.6) * this.k0;
+        sx += (tx - sx) * m;
+        y += (ty - y) * m;
+      }
+      // Contact shadow on the road.
+      const sh = clamp(1 - e.y / 2.2, 0.25, 1);
+      ctx.globalAlpha = alpha * 0.4 * sh * (1 - fog);
+      ctx.drawImage(this.shadowImg, sx - w * 0.45 * sh, groundY - w * 0.12 * sh, w * 0.9 * sh, w * 0.24 * sh);
+      // Baked glow, then the wafer, then a twinkle.
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = alpha * 0.55 * (1 - fog);
+      ctx.drawImage(this.glowImg, sx - w * 1.1, y - w * 1.1, w * 2.2, w * 2.2);
+      ctx.globalCompositeOperation = "source-over";
+      ctx.globalAlpha = alpha;
+      ctx.drawImage(spr.src, sx - (w * spin) / 2, y - h / 2, w * spin, h);
+      if (fog > 0.02 && spr.fog) {
+        ctx.globalAlpha = alpha * fog;
+        ctx.drawImage(spr.fog, sx - (w * spin) / 2, y - h / 2, w * spin, h);
+      }
+      const tw = Math.sin(this.fxTime * 6 + e.pos * 2.3);
+      if (tw > 0.55 && fog < 0.6) {
+        const ts = w * (0.5 + (tw - 0.55) * 1.6);
+        ctx.globalCompositeOperation = "lighter";
+        ctx.globalAlpha = alpha * (tw - 0.55) * 2.2 * (1 - fog);
+        ctx.drawImage(this.sparkImg, sx + w * 0.18 - ts / 2, y - w * 0.2 - ts / 2, ts, ts);
+        ctx.globalCompositeOperation = "source-over";
+      }
       ctx.globalAlpha = 1;
       return;
     }
 
-    // Soft contact shadow.
-    if (e.kind !== Kind.Prop) {
-      ctx.globalAlpha = alpha * 0.25;
-      ctx.fillStyle = "#5a3412";
-      ctx.beginPath();
-      ctx.ellipse(sx, groundY, w * 0.48, w * 0.09, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.globalAlpha = alpha;
+    // Contact shadow (props cast a softer, narrower one).
+    const shW = e.kind === Kind.Prop ? w * 0.75 : e.kind === Kind.Gate ? w * 1.05 : w * 1.1;
+    const shA = e.kind === Kind.Prop ? 0.45 : e.kind === Kind.Gate ? 0.5 : 0.75;
+    ctx.globalAlpha = alpha * shA * (1 - fog);
+    ctx.drawImage(this.shadowImg, sx - shW / 2 + w * 0.06, groundY - shW * 0.1, shW, shW * 0.22);
+
+    // Correct gate: glow behind it as David runs through.
+    if (e.kind === Kind.Gate && e.resolved && !e.hit) {
+      const gl = clamp(1 - e.t * 1.3, 0, 1);
+      if (gl > 0) {
+        ctx.globalCompositeOperation = "lighter";
+        ctx.globalAlpha = gl * 0.9;
+        ctx.drawImage(this.glowImg, sx - w * 1.4, groundY - h * 0.5 - w * 1.4, w * 2.8, w * 2.8);
+        ctx.globalCompositeOperation = "source-over";
+      }
     }
 
+    ctx.globalAlpha = alpha;
+    const x0 = sx - w / 2;
+    const y0 = groundY - h;
     if (e.flip) {
       ctx.save();
       ctx.translate(sx, 0);
       ctx.scale(-1, 1);
-      ctx.drawImage(img, -w / 2, groundY - h, w, h);
+      ctx.drawImage(spr.src, -w / 2, y0, w, h);
+      if (fog > 0.02 && spr.fog) {
+        ctx.globalAlpha = alpha * fog;
+        ctx.drawImage(spr.fog, -w / 2, y0, w, h);
+      }
       ctx.restore();
     } else {
-      ctx.drawImage(img, sx - w / 2, groundY - h, w, h);
+      ctx.drawImage(spr.src, x0, y0, w, h);
+      if (fog > 0.02 && spr.fog) {
+        ctx.globalAlpha = alpha * fog;
+        ctx.drawImage(spr.fog, x0, y0, w, h);
+      }
     }
 
     if (e.kind === Kind.Gate) {
+      // Answer banner hung under the lintel, as wide as the lane allows.
+      const lab = this.labels[e.slot];
+      const lw = Math.min(w * 1.0, k * 0.98);
+      const lh = (lw * lab.h) / lab.w;
+      const ly = y0 + h * 0.2;
+      ctx.globalAlpha = alpha;
+      ctx.drawImage(lab.src, sx - lw / 2, ly, lw, lh);
+      // Fog lifts off the banners earlier so they read sooner.
+      const bf = fog * 0.75;
+      if (bf > 0.02 && lab.fog) {
+        ctx.globalAlpha = alpha * bf;
+        ctx.drawImage(lab.fog, sx - lw / 2, ly, lw, lh);
+      }
       if (e.resolved && !e.hit) {
-        // Right answer: golden glow that swells and fades.
-        const g = clamp(1 - e.t * 1.6, 0, 1);
-        if (g > 0) {
-          ctx.globalAlpha = g * 0.6;
-          ctx.fillStyle = "#ffd75e";
-          ctx.fillRect(sx - w / 2, groundY - h, w, h);
+        const gl = clamp(1 - e.t * 1.6, 0, 1);
+        if (gl > 0) {
+          ctx.globalCompositeOperation = "lighter";
+          ctx.globalAlpha = gl * 0.7;
+          ctx.drawImage(lab.src, sx - lw / 2, ly, lw, lh);
+          ctx.globalCompositeOperation = "source-over";
         }
       }
-      const label = this.labels[e.slot];
-      const lw = w * 1.02;
-      const lh = (lw * label.height) / label.width;
-      ctx.globalAlpha = alpha;
-      ctx.drawImage(label, sx - lw / 2, groundY - h * 0.8, lw, lh);
     }
     ctx.globalAlpha = 1;
   }
@@ -1299,96 +2208,174 @@ export class RunnerEngine {
   private drawStone() {
     if (!this.stoneActive) return;
     const ctx = this.ctx;
-    const zc = this.stoneZ + CAM_D;
+    const zc = this.stoneZ + this.camD;
     const k = this.FX / zc;
-    const sx = this.cx + this.stoneX * k;
-    const sy = this.hy + this.G / zc - 0.75 * k;
-    const r = Math.max(2, 0.09 * k);
+    const sx = this.cx + (this.stoneX - this.camX) * k;
+    const gy = this.hy + this.G / zc;
+    const sy = gy - 0.75 * k;
+    const r = Math.max(2.5, 0.1 * k);
+    ctx.globalAlpha = 0.45;
+    ctx.drawImage(this.shadowImg, sx - r * 1.6, gy - r * 0.4, r * 3.2, r * 0.8);
+    // Motion trail back toward the camera.
     ctx.globalAlpha = 0.35;
-    ctx.fillStyle = "#fff3d0";
+    const zc2 = Math.max(0.5, zc - 3);
+    const k2 = this.FX / zc2;
+    const tx = this.cx + (this.stoneX - this.camX) * k2;
+    const ty = this.hy + this.G / zc2 - 0.75 * k2;
+    ctx.strokeStyle = "#fff3d0";
+    ctx.lineWidth = r * 1.2;
+    ctx.lineCap = "round";
     ctx.beginPath();
-    ctx.arc(sx, sy + r * 1.6, r * 0.8, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(tx, ty);
+    ctx.stroke();
     ctx.globalAlpha = 1;
-    ctx.fillStyle = "#6b5a49";
-    ctx.beginPath();
-    ctx.arc(sx, sy, r, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.drawImage(this.stoneImg, sx - r * 1.3, sy - r * 1.3, r * 2.6, r * 2.6);
   }
 
   private drawPlayer() {
     const ctx = this.ctx;
-    const img = this.img.david;
-    const k = this.FX / CAM_D;
-    const sx = this.cx + this.px * k;
+    const atlas = this.img.david;
+    const k = this.k0;
+    const sx = this.playerX();
     const groundY = this.H * FEET;
-    const aspect = (img.naturalWidth || 1) / (img.naturalHeight || 1);
-    const h = DAVID_H * k;
-    const w = h * aspect;
+    const s = (DAVID_H * k) / DAVID_REF_H;
 
-    // Shadow shrinks as he rises.
-    const lift = clamp(1 - this.py / (JUMP_H * 1.6), 0.35, 1);
-    ctx.globalAlpha = 0.3 * lift;
-    ctx.fillStyle = "#5a3412";
-    ctx.beginPath();
-    ctx.ellipse(sx, groundY, w * 0.42 * lift, w * 0.1 * lift, 0, 0, Math.PI * 2);
-    ctx.fill();
+    // Shadow shrinks and fades as he rises.
+    const lift = clamp(1 - this.py / (JUMP_H * 1.8), 0.45, 1);
+    const sw = k * 0.78 * lift * (this.slide > 0 && this.py <= 0 ? 1.35 : 1);
+    ctx.globalAlpha = 0.3 + 0.55 * lift;
+    ctx.drawImage(this.shadowImg, sx - sw / 2, groundY - sw * 0.12, sw, sw * 0.26);
 
-    // Procedural animation: run bob and squash/stretch, lean into lane
-    // changes, stretch in the air, squash on landing and while sliding.
+    // Pick the frame: run cycle, jump take-off / tuck, slide or stagger.
+    const airborne = this.py > 0.001;
+    const alive = !this.over && this.dying <= 0;
+    let fi: number;
+    if (!alive || this.hitAnim > 0) fi = 9;
+    else if (airborne) fi = this.pvy > JUMP_V * 0.25 ? 6 : 7;
+    else if (this.slide > 0) fi = 8;
+    else fi = this.runFrame();
+    const f = DAVID_FRAMES[fi];
+
     let scaleX = 1;
     let scaleY = 1;
-    let bob = 0;
-    let rot = this.lean;
-    const airborne = this.py > 0.001;
-    const running = this.started && !this.over && this.dying <= 0;
-    if (airborne) {
-      const st = clamp(this.pvy / JUMP_V, -1, 1) * 0.08;
+    let rot = this.lean * 0.6;
+    if (airborne && fi === 6) {
+      const st = clamp(this.pvy / JUMP_V, 0, 1) * 0.05;
       scaleY = 1 + st;
       scaleX = 1 - st * 0.6;
-    } else if (this.slide > 0) {
-      scaleY = 0.58;
-      scaleX = 1.16;
-      rot += Math.sin(this.phase * 2) * 0.02;
-    } else if (running) {
-      const s = Math.sin(this.phase * 2);
-      bob = Math.abs(Math.sin(this.phase)) * 0.06;
-      scaleY = 1 + s * 0.035;
-      scaleX = 1 - s * 0.025;
-      rot += Math.sin(this.phase) * 0.045; // weight shifts foot to foot
     }
-    if (this.landSquash > 0) {
+    if (this.landSquash > 0 && !airborne) {
       const q = this.landSquash / 0.16;
       scaleY *= 1 - 0.14 * q;
       scaleX *= 1 + 0.1 * q;
     }
-    if (this.dying > 0) {
-      rot += (0.9 - this.dying) * 0.6;
-      scaleY *= 0.85;
+    if (this.slide > 0 && !airborne) rot += Math.sin(this.phase * 2) * 0.015;
+    if (this.dying > 0) rot += (0.9 - this.dying) * 0.5;
+
+    // Golden rays behind the burst of a right answer.
+    if (this.goldFlash > 0) {
+      const rs = k * (1.8 + (0.45 - this.goldFlash) * 3);
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = clamp(this.goldFlash * 1.2, 0, 0.5);
+      ctx.translate(sx, groundY - DAVID_H * 0.6 * k);
+      ctx.rotate(this.fxTime * 0.8);
+      ctx.drawImage(this.raysImg, -rs, -rs, rs * 2, rs * 2);
+      ctx.restore();
     }
 
     let alpha = 1;
-    if (this.invuln > 0 && ((this.invuln * 12) | 0) % 2 === 0) alpha = 0.35;
+    if (this.invuln > 0 && alive && ((this.invuln * 12) | 0) % 2 === 0) alpha = 0.45;
     ctx.globalAlpha = alpha;
     ctx.save();
-    ctx.translate(sx, groundY - (this.py + bob) * k);
+    ctx.translate(sx, groundY - this.py * k);
     ctx.rotate(rot);
-    ctx.scale(scaleX, scaleY);
-    ctx.drawImage(img, -w / 2, -h, w, h);
+    ctx.scale(s * scaleX, s * scaleY);
+    ctx.drawImage(atlas, f.x, f.y, f.w, f.h, -f.ax, -f.ay, f.w, f.h);
     ctx.restore();
+    ctx.globalAlpha = 1;
+  }
+
+  private drawMotes() {
+    const ctx = this.ctx;
+    const img = this.pal.mote;
+    for (let i = 0; i < MOTES; i++) {
+      const m = this.motes[i];
+      const zc = m.z + this.camD;
+      if (zc < 0.8) continue;
+      const k = this.FX / zc;
+      const x = this.cx + (m.x - this.camX) * k;
+      const y = this.hy + this.G / zc - m.y * k;
+      const r = Math.min(9, Math.max(0.8, 0.035 * k * m.s));
+      const a = (1 - fogAt(m.z)) * 0.55 * clamp((zc - 0.8) * 2, 0, 1);
+      if (a < 0.02) continue;
+      ctx.globalAlpha = a;
+      ctx.drawImage(img, x - r, y - r, r * 2, r * 2);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  private drawSpeedLines() {
+    if (!this.started || this.dying > 0) return;
+    const intensity = clamp((this.speed - 13) / 11, 0, 1) * 0.32 + this.slowT * 0.5;
+    if (intensity < 0.02) return;
+    const ctx = this.ctx;
+    const R = Math.hypot(this.W, this.H) * 0.62;
+    ctx.globalAlpha = intensity;
+    ctx.strokeStyle = "#fff6e0";
+    ctx.lineWidth = 1.4;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    for (let i = 0; i < SPEED_LINES; i++) {
+      const l = this.lines[i];
+      if (l.r < 0.3 || l.r > 1.25) continue;
+      const c = Math.cos(l.a);
+      const s = Math.sin(l.a);
+      const r1 = l.r * R;
+      const r2 = r1 + R * (0.05 + l.r * 0.14);
+      ctx.moveTo(this.cx + c * r1, this.hy + s * r1);
+      ctx.lineTo(this.cx + c * r2, this.hy + s * r2);
+    }
+    ctx.stroke();
     ctx.globalAlpha = 1;
   }
 
   private drawParticles() {
     const ctx = this.ctx;
-    for (let i = 0; i < PARTICLE_POOL; i++) {
-      const p = this.parts[i];
-      if (!p.active) continue;
-      const a = p.life / p.max;
-      ctx.globalAlpha = a;
-      ctx.fillStyle = p.color;
-      const s = p.size * (0.5 + a * 0.5);
-      ctx.fillRect(p.x - s / 2, p.y - s / 2, s, s);
+    for (let pass = 0; pass < 2; pass++) {
+      const add = pass === 1;
+      if (add) ctx.globalCompositeOperation = "lighter";
+      for (let i = 0; i < PARTICLE_POOL; i++) {
+        const p = this.parts[i];
+        if (!p.active || p.add !== add) continue;
+        const a = p.life / p.max;
+        ctx.globalAlpha = add ? a : a * 0.8;
+        const s = p.size * (add ? 0.6 + a * 0.6 : 1);
+        ctx.drawImage(p.spr, p.x - s, p.y - s, s * 2, s * 2);
+      }
+    }
+    ctx.globalCompositeOperation = "source-over";
+    ctx.globalAlpha = 1;
+  }
+
+  private drawFlyers() {
+    const ctx = this.ctx;
+    const im = this.spr.manna.src;
+    for (let i = 0; i < FLYERS; i++) {
+      const f = this.flyers[i];
+      if (!f.active) continue;
+      const t = f.t;
+      const e = t * t * (3 - 2 * t);
+      const x = this.flyerX(f, e);
+      const y = this.flyerY(f, e);
+      const s = (this.W / 400) * (30 - 12 * t);
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = 0.6;
+      ctx.drawImage(this.glowImg, x - s, y - s, s * 2, s * 2);
+      ctx.globalCompositeOperation = "source-over";
+      ctx.globalAlpha = 1;
+      ctx.drawImage(im, x - s / 2, y - s / 2, s, s);
     }
     ctx.globalAlpha = 1;
   }

@@ -2,31 +2,74 @@
 // are small webp files bundled by Vite, so they need no assetUrl() rewrite.
 import davidUrl from "@/assets/runner/david.webp";
 import roadUrl from "@/assets/runner/road.webp";
-import skyUrl from "@/assets/runner/sky.webp";
-import palmUrl from "@/assets/runner/palm.webp";
-import pyramidUrl from "@/assets/runner/pyramid.webp";
-import duneUrl from "@/assets/runner/dune.webp";
+import sandUrl from "@/assets/runner/sand.webp";
+import farUrl from "@/assets/runner/far.webp";
+import midUrl from "@/assets/runner/mid.webp";
+import cloudsUrl from "@/assets/runner/clouds.webp";
 import rockUrl from "@/assets/runner/rock.webp";
 import beamUrl from "@/assets/runner/beam.webp";
 import cartUrl from "@/assets/runner/cart.webp";
-import mannaUrl from "@/assets/runner/manna.webp";
 import gateUrl from "@/assets/runner/gate.webp";
+import bannerUrl from "@/assets/runner/banner.webp";
+import mannaUrl from "@/assets/runner/manna.webp";
+import palmUrl from "@/assets/runner/palm.webp";
+import obeliskUrl from "@/assets/runner/obelisk.webp";
+import columnUrl from "@/assets/runner/column.webp";
+import sphinxUrl from "@/assets/runner/sphinx.webp";
+import shrubUrl from "@/assets/runner/shrub.webp";
+import jarsUrl from "@/assets/runner/jars.webp";
 
 const URLS = {
   david: davidUrl,
   road: roadUrl,
-  sky: skyUrl,
-  palm: palmUrl,
-  pyramid: pyramidUrl,
-  dune: duneUrl,
+  sand: sandUrl,
+  far: farUrl,
+  mid: midUrl,
+  clouds: cloudsUrl,
   rock: rockUrl,
   beam: beamUrl,
   cart: cartUrl,
-  manna: mannaUrl,
   gate: gateUrl,
+  banner: bannerUrl,
+  manna: mannaUrl,
+  palm: palmUrl,
+  obelisk: obeliskUrl,
+  column: columnUrl,
+  sphinx: sphinxUrl,
+  shrub: shrubUrl,
+  jars: jarsUrl,
 };
 
 export type RunnerImages = Record<keyof typeof URLS, HTMLImageElement>;
+
+/** A frame of the David atlas: source rect plus the anchor (between the feet). */
+export interface AtlasFrame {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  ax: number;
+  ay: number;
+}
+
+/**
+ * Frames of david.webp. 0-5: run cycle (the stride's bob is baked in, all six
+ * share one baseline); 6: jump take-off; 7: jump tuck; 8: slide; 9: hit.
+ */
+export const DAVID_FRAMES: readonly AtlasFrame[] = [
+  { x: 4, y: 4, w: 179, h: 397, ax: 90, ay: 395 },
+  { x: 187, y: 4, w: 165, h: 397, ax: 83, ay: 395 },
+  { x: 356, y: 4, w: 169, h: 397, ax: 85, ay: 395 },
+  { x: 529, y: 4, w: 162, h: 397, ax: 81, ay: 395 },
+  { x: 695, y: 4, w: 157, h: 397, ax: 79, ay: 395 },
+  { x: 856, y: 4, w: 165, h: 397, ax: 83, ay: 395 },
+  { x: 1025, y: 4, w: 180, h: 516, ax: 90, ay: 513 },
+  { x: 1209, y: 4, w: 301, h: 289, ax: 151, ay: 286 },
+  { x: 1514, y: 4, w: 279, h: 239, ax: 140, ay: 236 },
+  { x: 1797, y: 4, w: 262, h: 422, ax: 131, ay: 419 },
+];
+/** Height in atlas pixels of David standing in the run frames. */
+export const DAVID_REF_H = 385;
 
 let cache: Promise<RunnerImages> | null = null;
 
@@ -57,3 +100,6 @@ export function loadRunnerImages(): Promise<RunnerImages> {
   }
   return cache;
 }
+
+/** URL of the manna art, for the HUD icon. */
+export const MANNA_ICON_URL = mannaUrl;
