@@ -236,8 +236,10 @@ export function RunnerGame({ lang, onExit }: { lang: Language; onExit: () => voi
     if ((e.target as HTMLElement).closest("button")) sfx.playClick();
   };
 
-  const promptPx = Math.round(Math.max(18, Math.min(25, frame.w * 0.05)));
-  const answerPx = Math.round(Math.max(15, Math.min(19, frame.w * 0.04)));
+  // The card stays compact so the horizon backdrop (hills, treeline) shows below it.
+  const promptPx = Math.round(Math.max(17, Math.min(23, frame.w * 0.046, frame.h * 0.024)));
+  const answerPx = Math.round(Math.max(15, Math.min(18, frame.w * 0.039, frame.h * 0.021)));
+  const showPortrait = frame.w >= 520;
   const slingSecs = Math.ceil((1 - hud.sling) * 15);
 
   return (
@@ -308,10 +310,10 @@ export function RunnerGame({ lang, onExit }: { lang: Language; onExit: () => voi
             {question && (
               <div
                 className="pointer-events-none absolute inset-x-0 z-10 flex justify-center px-3"
-                style={{ top: `calc(${SAFE_TOP} + 72px)` }}
+                style={{ top: `calc(${SAFE_TOP} + 70px)` }}
               >
                 <div
-                  className="rp-drop relative w-full max-w-[560px] px-3 pb-3 pt-2.5"
+                  className="rp-drop relative w-full max-w-[560px] px-2.5 pb-2 pt-1.5"
                   style={pixelBox(
                     CREAM,
                     feedback === "ok" ? GREEN_DARK : feedback === "wrong" ? "#a8321f" : OUTLINE,
@@ -319,16 +321,16 @@ export function RunnerGame({ lang, onExit }: { lang: Language; onExit: () => voi
                   )}
                 >
                   <div className="flex items-start gap-2.5" dir={rtl ? "rtl" : "ltr"}>
-                    <Portrait />
+                    {showPortrait && <Portrait />}
                     <p
-                      className="flex-1 self-center text-start leading-[1.18]"
+                      className="flex-1 self-center text-start leading-[1.15]"
                       style={{ fontSize: promptPx, fontWeight: 700, color: INK }}
                     >
                       {question.prompt}
                     </p>
                   </div>
                   <div
-                    className="my-2 h-[3px]"
+                    className="my-1.5 h-[3px]"
                     style={{
                       background: `repeating-linear-gradient(90deg, ${CREAM_SHADE} 0 6px, transparent 6px 9px)`,
                     }}
@@ -351,7 +353,7 @@ export function RunnerGame({ lang, onExit }: { lang: Language; onExit: () => voi
                         <div
                           key={i}
                           dir={rtl ? "rtl" : "ltr"}
-                          className="relative flex min-h-[2.6em] items-center justify-center px-1 py-1 text-center font-bold leading-[1.1] break-words"
+                          className="relative flex min-h-[2.1em] items-center justify-center px-1 py-0.5 text-center font-bold leading-[1.1] break-words"
                           style={{
                             ...pixelBox(fill, rim, 3),
                             fontSize: answerPx,

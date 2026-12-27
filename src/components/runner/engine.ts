@@ -1,32 +1,30 @@
-// Canvas engine of the pastoral David map: a pseudo-3D runner seen from
-// behind David, with the road tilted away to a horizon of hills like the
-// Egypt map, drawn entirely as pixel art. David runs in three lanes, jumps
-// fences and logs, ducks under beams and branches, dodges sheep, hay, rocks
-// and carts, collects manna and answers trivia by running through one of
-// three wooden gates.
+// Canvas engine of the pastoral David map: a top-down 3/4 vertical scroller.
+// The world scrolls down while David runs up the screen in three lanes,
+// jumps fences and logs, ducks under beams and branches, dodges sheep, hay,
+// rocks and carts, collects manna and answers trivia by running through one
+// of three wooden gates.
 //
 // Gameplay works in world units along the track: `dist` is how far David has
 // run and every entity stores its absolute track position `pos`, so its
-// depth ahead of David is z = pos - dist. Lanes sit at x = -1, 0, 1.
-//
-// Projection (same pinhole model as egypt/engine.ts): a ground point at depth
-// z lands on row hy + G / (z + CAM_D) and one world unit across measures
-// FX / (z + CAM_D) px there. The camera follows David sideways (camX).
+// distance ahead of David is `pos - dist`. Lanes sit at x = -1, 0, 1.
 //
 // Rendering is pixel-perfect: the world is drawn into a small offscreen canvas
-// (about 190-260 px wide, about 430 rows) with whole-pixel positions, then
-// scaled up by an integer factor with smoothing off. The ground is a mode-7
-// floor: every row below the horizon samples palette-indexed grass, path,
-// stream and plaza textures (pastureGround.ts) at its depth, with mip levels,
-// depth stripes and dithered distance haze. Above the horizon a baked sky,
-// clouds and two rows of hills (pastureBackdrop.ts) scroll with parallax.
-// Sprites scale with depth at quantised scale steps so they do not shimmer,
-// and are drawn back to front. Only the gate sign texts are drawn afterwards
-// at device resolution so they stay crisp in every script.
+// (about 190-240 px wide, height from the screen aspect) with whole-pixel
+// positions, then scaled up by an integer factor with smoothing off. Every
+// sprite uses that same pixel size; nothing is scaled with depth. Only the
+// gate sign texts are drawn afterwards at device resolution so they stay crisp
+// in every script. Ground chunks (meadow, stream with a bridge, village
+// cobbles) are pre-rendered once per size; the frame loop only blits.
+//
+// The camera is tilted a little: the top of the screen shows a horizon with a
+// parallax backdrop (sky, clouds, far hills with Bethlehem, near hills and a
+// treeline). The meadow ends in a bright crest at the horizon row, and things
+// beyond the crest are drawn sunk behind it, so they rise into view over the
+// hill as David runs towards them.
 //
 // Everything that lives inside the frame loop is preallocated (entity,
-// particle, flyer and draw-list pools, the ground ImageData, fogged copies of
-// the atlas, shadows and labels) so the loop does not allocate.
+// particle, flyer and draw-list pools; shadows, boards and labels are baked
+// into offscreen canvases) so the loop does not allocate.
 
 import type { GameQuestion, Language } from "@/components/game/questionBank";
 import type { AnswerRecord } from "@/components/game/runLog";
@@ -35,9 +33,8 @@ import { sfx } from "@/lib/sfx";
 import { RunnerQuestionFeed } from "./runnerQuestions";
 import { PIXEL_FONT_STACK, type RunnerImages } from "./runnerAssets";
 import { ATLAS, type SpriteName } from "./pastureAtlas";
-import { bakeDavid, DAVID_FH, DAVID_FOOT, DAVID_FW } from "./davidSprite";
-import { GroundSet, TEX_PU, TEX_UNITS, TEX_W, BAND_IN, BAND_W, type GroundTex } from "./pastureGround";
-import { bakeBackdrop, HAZE, type Backdrop } from "./pastureBackdrop";
+import { bakeDavid, DAVID_FH, DAVID_FOOT, DAVID_FW, DF } from "./davidSprite";
+import { bakeBackdrop, type Backdrop } from "./pastureBackdrop";
 
 // ----- Gameplay tuning (same feel as the original runner) -----
 const SPEED_START = 12;
@@ -66,43 +63,29 @@ const READ_MAX = 8;
 const PTS_MANNA = 10;
 const PTS_CORRECT = 250;
 
-// ----- Camera and layout (low-res game pixels) -----
-const TARGET_H = 430; // aim for about this many game px down
-const CAM_D = 6; // camera distance behind David (world units)
-const HORIZON = 0.3; // horizon row, fraction of the buffer height
-const FEET = 0.86; // David's feet row, fraction of the buffer height
-const LANE_K_W = 0.3; // lane spacing at David's depth: at most this fraction of the width ...
-const LANE_K_H = 0.136; // ... and of the height
-const CAM_FOLLOW = 0.55; // how far the camera follows David sideways
-const Z_SPAWN = 46; // gameplay entities appear this far ahead
-const Z_FAR = 100; // scenery is laid out to here
-const Z_BEHIND = 3; // entities are dropped this far behind David
-const UNIT_PX = 36; // atlas px per world unit at sprite scale 1
-const DS = 2; // David is drawn at twice the game pixel size
+// ----- Pixel layout (low-res game pixels) -----
+const PXU = 8; // game px per world unit along the track
+const LANE_W = 40; // px between lane centres
+const PATH_HALF = 64; // half width of the dirt path
+const LIFT = 26; // px of screen lift per world unit of jump height
+const FEET = 0.8; // David's feet, fraction of the screen height
+const HORIZON = 0.25; // first ground row, fraction of the screen height
+const SINK = 0.5; // px a thing beyond the crest sinks per px of distance
+const CAM_FOLLOW = 0.3; // the view slides this much with David's lane
+const CAM_MAX = Math.ceil(LANE_W * CAM_FOLLOW) + 1;
+const TARGET_W = 190; // aim for about this many game px across
+const MIN_H = 300; // ... and at least this many down
 
-const FOG_NEAR = 14;
-const FOG_FAR = 82;
-const FOGN = 5; // haze levels (0 = clear .. 4 = horizon haze)
-const STRIPE = 2; // world units per depth stripe of the ground
-
-const MEADOW_LEN = 32; // world units per ground chunk
-const STREAM_LEN = 10;
+const MEADOW_LEN = 32; // world units per ground chunk (all multiples of 2)
+const STREAM_LEN = 12;
 const VILLAGE_LEN = 40;
-const SEGS = 16;
+const SEGS = 12;
 
-// Answer gates (world units).
-const GATE_POST = 0.47; // post centre offset from the lane centre
-const GATE_H = 2.3;
-const BOARD_W_U = 0.88;
-const BOARD_H_U = 0.58;
-const BOARD_Y_U = 1.64; // board bottom above the ground
-const LABEL_W_U = 0.8;
-const LABEL_H_U = 0.42;
+const BOARD_W = 42;
+const BOARD_H = 22;
+const BOARD_TOP = 10; // board top below the gate sprite top
 
-// Duck obstacles: a bar on two posts at head height.
-const BAR_Y_U = 1.3;
-
-const ENT_POOL = 560;
+const ENT_POOL = 240;
 const PARTICLE_POOL = 280;
 const FLYERS = 14;
 const LEAVES = 9;
@@ -133,7 +116,7 @@ interface Ent {
   active: boolean;
   kind: Kind;
   pos: number;
-  /** Lateral position in world units (lane centres at -1, 0, 1). */
+  /** Lane x (-1..1) for track entities; px offset from the centre for props. */
   x: number;
   /** Height above the ground in world units (manna). */
   lift: number;
@@ -141,8 +124,6 @@ interface Ent {
   /** Second idle frame (sheep bob), or null. */
   alt: Rect | null;
   flip: boolean;
-  /** Sprite size multiplier: world size = atlas px / UNIT_PX * sc. */
-  sc: number;
   /** Collision already evaluated (or collected). */
   resolved: boolean;
   hit: boolean;
@@ -151,20 +132,13 @@ interface Ent {
   /** Seconds since resolved, for gate glow / fade animations. */
   t: number;
   phase: number;
-  /** Sideways escape speed (units/s) of a sheep that was startled, and offset. */
+  /** Sideways escape speed (px/s) of a sheep that was startled, and offset. */
   flee: number;
   fx: number;
-  /** Ground shadow width in world units (0 = none). */
+  /** Ground shadow width in px (0 = none). */
   shadow: number;
   /** A scampering sheep: the sprite whose tilt matches the run direction. */
   sheep: boolean;
-  /** Depth this frame, the draw-order key. */
-  key: number;
-  /** Gate sign text area in game px, written while drawing. */
-  bx: number;
-  by: number;
-  bw: number;
-  bh: number;
 }
 
 interface Particle {
@@ -238,30 +212,42 @@ const C = {
   outline: "#4b271e",
   ink: "#2e1a12",
   grass: "#b6c93c",
+  grassDark: "#a4bb36",
+  grassLight: "#c6d64a",
+  grassRim: "#d4e05e",
+  tuft: "#7f9e2e",
+  tuftLight: "#dfe777",
   sand: "#f8e591",
+  sandLight: "#fdf1b4",
+  sandDark: "#ecd06a",
+  sandEdge: "#e6c763",
+  pebble: "#d9b452",
+  pebbleGrey: "#c0ae89",
+  waterDeep: "#2a5a8c",
+  water: "#3b7fb8",
+  waterLight: "#5aa7d6",
+  foam: "#a6dcef",
+  dirt: "#a75934",
+  dirtDark: "#8b4e34",
+  dirtDeep: "#703a27",
+  plank: "#c06d40",
+  plankDark: "#a75934",
+  plankLight: "#d88c57",
+  curb: "#948f71",
+  curbDark: "#6a6351",
+  curbLine: "#4a473e",
   cream: "#f8f3e7",
   creamLight: "#fffaf0",
   creamShade: "#e2cca8",
   stone: "#7d735b",
   stoneLight: "#b3ae95",
-  rope: "#c0ae89",
-  wood: "#c06d40",
-  woodDark: "#8b4e34",
-  woodDeep: "#703a27",
-  woodLight: "#d88c57",
-  leaf: "#5cc488",
-  leafDark: "#23935f",
-  bloom: "#f07fa0",
   green: "#23935f",
   greenLight: "#5cc488",
-  greenFill: "#d9f2c4",
   red: "#d94f2c",
   redDark: "#b12c20",
-  redFill: "#f6d3c4",
   flash: "#fff38a",
   hurt: "#b12c20",
 };
-type FogColor = keyof typeof C;
 const GOLD = ["#fff38a", "#fbd25a", "#f8bd3a", "#fffaf0"];
 const DUST = ["#fdf1b4", "#ecd06a", "#f8e591"];
 const WOOD = ["#c06d40", "#8b4e34", "#d88c57", "#703a27"];
@@ -270,11 +256,7 @@ const GREY = ["#948f71", "#7d735b", "#b3ae95", "#6a6351"];
 const WOOL = ["#fffaf0", "#f8f3e7", "#e2cca8"];
 const REDS = ["#d94f2c", "#f07fa0", "#fffaf0"];
 const LEAF_COLS = ["#e9790b", "#f59a1e", "#fbd25a", "#c9520e"];
-const SHADE = "rgba(46, 26, 18, 0.24)";
-
-/** Haze mix of each fog level for sprites (ground goes all the way to 1). */
-const SPRITE_FOG = [0, 0.25, 0.5, 0.72, 0.88];
-const BAYER4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+const FLOWER_COLS = ["#fffaf0", "#fbd25a", "#f07fa0", "#fffaf0"];
 
 function clamp(v: number, lo: number, hi: number) {
   return v < lo ? lo : v > hi ? hi : v;
@@ -302,6 +284,37 @@ function ctx2d(c: HTMLCanvasElement): CanvasRenderingContext2D {
   return g;
 }
 
+/** Deterministic random for baked chunks (stable look between loads). */
+function seeded(seed: number) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+function hash2(x: number, y: number, seed: number) {
+  let h = (x * 374761393 + y * 668265263 + seed * 2147483647) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h ^= h >>> 16;
+  return (h >>> 0) / 4294967296;
+}
+
+/** Smooth value noise in 0..1. */
+function vnoise(x: number, y: number, seed: number) {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const fx = x - ix;
+  const fy = y - iy;
+  const sx = fx * fx * (3 - 2 * fx);
+  const sy = fy * fy * (3 - 2 * fy);
+  const a = hash2(ix, iy, seed);
+  const b = hash2(ix + 1, iy, seed);
+  const c = hash2(ix, iy + 1, seed);
+  const d = hash2(ix + 1, iy + 1, seed);
+  return a + (b - a) * sx + (c - a) * sy + (a - b - c + d) * sx * sy;
+}
+
 function rgb(hex: string): [number, number, number] {
   return [
     parseInt(hex.slice(1, 3), 16),
@@ -310,22 +323,8 @@ function rgb(hex: string): [number, number, number] {
   ];
 }
 
-function mixHex(hex: string, to: string, f: number) {
-  const a = rgb(hex);
-  const b = rgb(to);
-  const c = a.map((v, i) => Math.round(v + (b[i] - v) * f));
-  return `#${((1 << 24) | (c[0] << 16) | (c[1] << 8) | c[2]).toString(16).slice(1)}`;
-}
-
-/**
- * Snaps a sprite scale to a fixed ladder (1/16 steps below 1, 1/8 up to 2,
- * 1/4 above) so a sprite keeps exactly the same pixels between steps.
- */
-function qscale(s: number) {
-  if (s < 1) return Math.max(1, Math.floor(s * 16)) / 16;
-  if (s < 2) return Math.floor(s * 8) / 8;
-  return Math.floor(s * 4) / 4;
-}
+/** Grass overhang along the path edge, periodic every 16 rows. */
+const FRINGE = [0, 1, 1, 2, 1, 0, 0, 1, 2, 2, 1, 0, 1, 1, 0, 0];
 
 function rect(name: SpriteName): Rect {
   const r = ATLAS[name];
@@ -357,11 +356,13 @@ export class RunnerEngine {
   private offY = 0;
   private CX = 0;
   private FY = 0; // David's feet row
-  private hy = 0; // horizon row
-  private k0 = 1; // game px per world unit at David's depth
-  private G = 0; // ground projection constant: row = hy + G / (z + CAM_D)
-  private FX = 0; // lateral projection constant: px per unit = FX / (z + CAM_D)
-  private camX = 0;
+  private HZ = 0; // horizon: the first ground row (the meadow crest)
+  private GW = 1; // ground chunk width (buffer plus camera slack)
+  private camX = 0; // sideways view offset in game px
+  private zAhead = 50; // world units from David to the far end of the rise zone
+  private zBehind = 14;
+  private builtLW = 0;
+  private builtLH = 0;
 
   private raf = 0;
   private last = 0;
@@ -402,7 +403,8 @@ export class RunnerEngine {
   private goldFlash = 0;
   private lastCoinSfx = 0;
   private fxTime = 0;
-  private lastDist = 0;
+  private scrollPx = 0;
+  private lastScrollPx = 0;
   private fpsAvg = 60;
 
   // Sling
@@ -422,20 +424,16 @@ export class RunnerEngine {
   private clearFrom = 0;
   private clearTo = 0;
   private labels: HTMLCanvasElement[] = [];
-  private labelKey = 0;
+  private labelS = 0;
 
   // Ground
   private segs: Segment[] = [];
   private segHead = 0;
   private segCursor = 0;
   private lastSeg: Seg = Seg.Meadow;
-  private ground: GroundSet;
-  /** Ground colours: FOGN haze levels x 2 depth stripes x 256 indices (ABGR). */
-  private pals = new Uint32Array(FOGN * 2 * 256);
-  private hazeU32 = 0;
-  private groundImg: ImageData | null = null;
-  private groundU32 = new Uint32Array(0);
-  private backdrop: Backdrop | null = null;
+  private meadowC: HTMLCanvasElement[] = [];
+  private streamC: HTMLCanvasElement[] = [];
+  private villageC: HTMLCanvasElement | null = null;
 
   // Spawning
   private spawnCursor = 0;
@@ -451,14 +449,16 @@ export class RunnerEngine {
   private mannaTy = 0;
 
   // Art
+  private atlas: HTMLImageElement;
+  private flipped: HTMLCanvasElement;
   private atlasW: number;
-  /** The atlas and its mirror image, pre-blended with the haze per fog level. */
-  private atlasFog: CanvasImageSource[] = [];
-  private flipFog: CanvasImageSource[] = [];
-  private fc = {} as Record<FogColor, string[]>;
   private r: Record<SpriteName, Rect>;
-  private david: HTMLCanvasElement;
+  private davidC: HTMLCanvasElement;
+  private backdrop: Backdrop | null = null;
   private shadows: HTMLCanvasElement[] = [];
+  private boards: HTMLCanvasElement[] = []; // normal, right, wrong
+  private beamShade: HTMLCanvasElement;
+  private cobble: ImageData | null = null;
 
   // HUD throttling
   private hudTimer = 0;
@@ -488,84 +488,41 @@ export class RunnerEngine {
     this.lo = makeCanvas(1, 1);
     this.g = ctx2d(this.lo);
     this.feed = new RunnerQuestionFeed(lang);
+    this.atlas = img.atlas;
     this.atlasW = img.atlas.naturalWidth || 256;
-    const atlasH = img.atlas.naturalHeight || 256;
 
     const r = {} as Record<SpriteName, Rect>;
     for (const k of Object.keys(ATLAS) as SpriteName[]) r[k] = rect(k);
     this.r = r;
-    this.david = bakeDavid();
+    this.davidC = bakeDavid();
 
-    // Mirrored atlas so scenery can face either way, then hazed copies of both.
-    const flipped = makeCanvas(this.atlasW, atlasH);
-    const fg = ctx2d(flipped);
+    // Mirrored atlas so scenery can face either way.
+    this.flipped = makeCanvas(this.atlasW, img.atlas.naturalHeight || 256);
+    const fg = ctx2d(this.flipped);
     fg.translate(this.atlasW, 0);
     fg.scale(-1, 1);
     fg.drawImage(img.atlas, 0, 0);
-    this.atlasFog.push(img.atlas);
-    this.flipFog.push(flipped);
-    let cobble: ImageData | null = null;
     try {
-      const base = makeCanvas(this.atlasW, atlasH);
-      const bg = ctx2d(base);
-      bg.drawImage(img.atlas, 0, 0);
-      const src = bg.getImageData(0, 0, this.atlasW, atlasH);
-      cobble = bg.getImageData(r.cobble.x, r.cobble.y, r.cobble.w, r.cobble.h);
-      const [hr, hg, hb] = rgb(HAZE);
-      for (let lvl = 1; lvl < FOGN; lvl++) {
-        const f = SPRITE_FOG[lvl];
-        const im = new ImageData(new Uint8ClampedArray(src.data), this.atlasW, atlasH);
-        const d = im.data;
-        for (let i = 0; i < d.length; i += 4) {
-          d[i] += (hr - d[i]) * f;
-          d[i + 1] += (hg - d[i + 1]) * f;
-          d[i + 2] += (hb - d[i + 2]) * f;
-        }
-        const c = makeCanvas(this.atlasW, atlasH);
-        ctx2d(c).putImageData(im, 0, 0);
-        const cf = makeCanvas(this.atlasW, atlasH);
-        const cfg = ctx2d(cf);
-        cfg.translate(this.atlasW, 0);
-        cfg.scale(-1, 1);
-        cfg.drawImage(c, 0, 0);
-        this.atlasFog.push(c);
-        this.flipFog.push(cf);
-      }
+      const cg = ctx2d(makeCanvas(r.cobble.w, r.cobble.h));
+      cg.drawImage(
+        img.atlas,
+        r.cobble.x,
+        r.cobble.y,
+        r.cobble.w,
+        r.cobble.h,
+        0,
+        0,
+        r.cobble.w,
+        r.cobble.h,
+      );
+      this.cobble = cg.getImageData(0, 0, r.cobble.w, r.cobble.h);
     } catch {
-      // A tainted canvas (should not happen with bundled art): no haze on sprites.
-      while (this.atlasFog.length < FOGN) {
-        this.atlasFog.push(img.atlas);
-        this.flipFog.push(flipped);
-      }
+      this.cobble = null;
     }
-    for (const k of Object.keys(C) as FogColor[])
-      this.fc[k] = SPRITE_FOG.map((f) => (f > 0 ? mixHex(C[k], HAZE, f) : C[k]));
 
-    // Ground textures and their palettes (stripes x haze levels).
-    this.ground = new GroundSet(cobble, {
-      meadow: MEADOW_LEN,
-      stream: STREAM_LEN,
-      village: VILLAGE_LEN,
-    });
-    const [hr, hg, hb] = rgb(HAZE);
-    this.hazeU32 = (0xff000000 | (hb << 16) | (hg << 8) | hr) >>> 0;
-    const pal = this.ground.palette;
-    for (let f = 0; f < FOGN; f++)
-      for (let s = 0; s < 2; s++)
-        for (let i = 0; i < pal.length; i++) {
-          const p = pal[i];
-          const m = s ? 0.955 : 1;
-          let cr = ((p >> 16) & 255) * m;
-          let cg = ((p >> 8) & 255) * m;
-          let cbl = (p & 255) * m;
-          const t = f / (FOGN - 1);
-          cr = Math.round(cr + (hr - cr) * t);
-          cg = Math.round(cg + (hg - cg) * t);
-          cbl = Math.round(cbl + (hb - cbl) * t);
-          this.pals[(f * 2 + s) * 256 + i] = (0xff000000 | (cbl << 16) | (cg << 8) | cr) >>> 0;
-        }
-
-    for (let w = 0; w <= 160; w++) this.shadows.push(this.bakeShadow(Math.max(3, w)));
+    for (let w = 0; w <= 80; w++) this.shadows.push(this.bakeShadow(Math.max(4, w)));
+    this.boards = [this.bakeBoard(0), this.bakeBoard(1), this.bakeBoard(2)];
+    this.beamShade = this.bakeBeamShade();
 
     for (let i = 0; i < ENT_POOL; i++) {
       this.ents.push({
@@ -577,7 +534,6 @@ export class RunnerEngine {
         spr: r.rock,
         alt: null,
         flip: false,
-        sc: 1,
         resolved: false,
         hit: false,
         slot: 0,
@@ -587,11 +543,6 @@ export class RunnerEngine {
         fx: 0,
         shadow: 0,
         sheep: false,
-        key: 0,
-        bx: 0,
-        by: 0,
-        bw: 0,
-        bh: 0,
       });
       this.drawList.push(this.ents[i]);
     }
@@ -614,7 +565,7 @@ export class RunnerEngine {
     for (let i = 0; i < LEAVES; i++)
       this.leaves.push({
         x: rand(0, 200),
-        y: rand(150, 400),
+        y: rand(0, 400),
         vx: rand(-6, 6),
         ph: rand(0, 6),
         col: pick(LEAF_COLS),
@@ -741,7 +692,7 @@ export class RunnerEngine {
       if (!e.active || e.resolved || e.kind > Kind.Block) continue;
       if (e.x !== laneX) continue;
       const z = e.pos - this.dist;
-      if (z > 0.2 && z < Z_SPAWN && z < best) {
+      if (z > 0.2 && z < this.zAhead && z < best) {
         best = z;
         target = e;
       }
@@ -768,35 +719,39 @@ export class RunnerEngine {
     c.height = dh;
     this.W = w;
     this.H = h;
-    // Integer scale that gives about TARGET_H rows: big chunky pixels, and
-    // David (44 px of art drawn at 2x) about a fifth of the screen tall.
-    this.S = Math.max(1, Math.round(dh / TARGET_H));
-    const LW = Math.ceil(dw / this.S);
-    const LH = Math.ceil(dh / this.S);
-    this.offX = Math.floor((dw - LW * this.S) / 2);
-    this.offY = Math.floor((dh - LH * this.S) / 2);
+    // Largest integer scale that keeps about TARGET_W game px across and
+    // enough rows to see what is coming.
+    this.S = Math.max(1, Math.min(Math.floor(dw / TARGET_W), Math.floor(dh / MIN_H)));
+    this.LW = Math.ceil(dw / this.S);
+    this.LH = Math.ceil(dh / this.S);
+    this.offX = Math.floor((dw - this.LW * this.S) / 2);
+    this.offY = Math.floor((dh - this.LH * this.S) / 2);
+    this.lo.width = this.LW;
+    this.lo.height = this.LH;
+    this.g = ctx2d(this.lo);
     this.ctx = ctx2d(c);
-    this.CX = LW >> 1;
-    this.hy = Math.round(LH * HORIZON);
-    this.FY = Math.round(LH * FEET);
-    this.k0 = Math.min(LW * LANE_K_W, LH * LANE_K_H);
-    this.G = (this.FY - this.hy) * CAM_D;
-    this.FX = this.k0 * CAM_D;
+    this.CX = this.LW >> 1;
+    this.FY = Math.round(this.LH * FEET);
+    this.HZ = Math.round(this.LH * HORIZON);
+    this.GW = this.LW + CAM_MAX * 2 + 2;
+    // Visible ground plus the rise zone behind the crest (the tallest prop
+    // pokes over it from about 110 px of track away).
+    this.zAhead = (this.FY - this.HZ) / PXU + 110 / (SINK * PXU);
+    this.zBehind = (this.LH - this.FY + 12) / PXU;
     this.mannaTx = w * 0.7;
     this.mannaTy = 40;
-    if (LW !== this.LW || LH !== this.LH || !this.groundImg) {
-      this.LW = LW;
-      this.LH = LH;
-      this.lo.width = LW;
-      this.lo.height = LH;
-      this.g = ctx2d(this.lo);
-      this.groundImg = this.g.createImageData(LW, Math.max(1, LH - this.hy - 1));
-      this.groundU32 = new Uint32Array(this.groundImg.data.buffer);
-      this.backdrop = bakeBackdrop(LW, this.hy);
+    const lwChanged = this.builtLW !== this.LW;
+    if (lwChanged) {
+      this.builtLW = this.LW;
+      this.buildGround();
     }
-    const key = Math.round(this.k0 * this.S);
-    if (this.labelKey !== key) {
-      this.labelKey = key;
+    if (lwChanged || this.builtLH !== this.LH || !this.backdrop) {
+      this.builtLH = this.LH;
+      const t = this.r.town;
+      this.backdrop = bakeBackdrop(this.LW, this.HZ, { img: this.atlas, x: t.x, y: t.y, w: t.w, h: t.h });
+    }
+    if (this.labelS !== this.S) {
+      this.labelS = this.S;
       if (this.q) for (let i = 0; i < 3; i++) this.drawLabel(i, this.q.answers[i]);
     }
   }
@@ -812,7 +767,6 @@ export class RunnerEngine {
     this.bestStreak = 0;
     this.records = [];
     this.px = 0;
-    this.camX = 0;
     this.lane = 1;
     this.py = 0;
     this.pvy = 0;
@@ -840,10 +794,10 @@ export class RunnerEngine {
     for (const p of this.parts) p.active = false;
     for (const f of this.flyers) f.active = false;
     for (const s of this.segs) s.start = -1e9;
-    this.segCursor = -Z_BEHIND - 5;
+    this.segCursor = -Math.ceil(this.zBehind / 2) * 2 - 2;
     this.lastSeg = Seg.Stream; // start on a meadow
     this.spawnCursor = 22; // a calm start
-    this.lastDist = 0;
+    this.scrollPx = this.lastScrollPx = 0;
     this.fillSegments();
     this.hudLast.lives = -1;
     this.emitHud(true);
@@ -958,7 +912,7 @@ export class RunnerEngine {
   /** Title screen: scenery scrolls, David runs, nothing to hit. */
   private attract(dt: number) {
     this.dist += 7 * dt;
-    this.phase += dt * 10;
+    this.phase += dt * 15;
     this.fillSegments();
     this.cullEntities(dt);
     this.updateParticles(dt);
@@ -1003,7 +957,7 @@ export class RunnerEngine {
     if (this.slide > 0 && this.py <= 0) this.slide -= dt;
     if (this.landSquash > 0) this.landSquash -= dt;
     if (this.invuln > 0) this.invuln -= dt;
-    this.phase += dt * (8 + this.speed * 0.35);
+    this.phase += dt * (14 + this.speed * 0.45);
 
     if (this.slingCd > 0) this.slingCd = Math.max(0, this.slingCd - dt);
     this.shake = Math.max(0, this.shake - dt * 40);
@@ -1064,7 +1018,7 @@ export class RunnerEngine {
       this.q = q;
       this.qState = 1;
       const read = readingDelay(q);
-      this.gatePos = this.dist + Z_SPAWN + this.speed * read;
+      this.gatePos = this.dist + this.zAhead + this.speed * read;
       this.clearFrom = this.gatePos - this.speed * 1.6;
       this.clearTo = this.gatePos + this.speed * 1.1;
       // Anything already queued inside the gate zone goes.
@@ -1081,9 +1035,9 @@ export class RunnerEngine {
         this.cb.onTier(tier);
       }
       this.cb.onQuestion(q);
-    } else if (this.qState === 1 && this.dist + Z_SPAWN >= this.gatePos) {
+    } else if (this.qState === 1 && this.dist + this.zAhead >= this.gatePos) {
       for (let i = 0; i < 3; i++) {
-        const e = this.alloc(Kind.Gate, this.gatePos, i - 1, this.r.gate);
+        const e = this.alloc(Kind.Gate, this.gatePos, i - 1, this.r.gatearch);
         if (!e) break;
         e.slot = i;
         e.shadow = 0;
@@ -1112,9 +1066,8 @@ export class RunnerEngine {
       this.score += PTS_CORRECT * this.multiplier;
       this.goldFlash = 0.45;
       this.slowT = 0.5;
-      const cy = this.FY - DAVID_FOOT * DS * 0.55;
-      this.burst(this.playerX(), cy, 40, GOLD, 90, false, 2);
-      this.burst(this.playerX(), cy, 12, GOLD, 40, false, 3);
+      this.burst(this.playerX(), this.FY - 32, 40, GOLD, 80, false, 2);
+      this.burst(this.playerX(), this.FY - 32, 12, GOLD, 36, false, 3);
       sfx.playCorrect(this.streak >= 2);
     } else {
       this.streak = 0;
@@ -1135,7 +1088,7 @@ export class RunnerEngine {
     this.redFlash = 0.4;
     this.hitAnim = 0.38;
     if (!fromGate) sfx.playPenalty();
-    this.burst(this.playerX(), this.FY - DAVID_FOOT * DS * 0.5, 18, REDS, 60, false, 2);
+    this.burst(this.playerX(), this.FY - 30, 16, REDS, 50, false, 2);
     if (this.lives <= 0) {
       this.lives = 0;
       this.dying = 0.9;
@@ -1160,7 +1113,7 @@ export class RunnerEngine {
 
   // ----- Spawning -----
 
-  private alloc(kind: Kind, pos: number, x: number, spr: Rect, sc = 1): Ent | null {
+  private alloc(kind: Kind, pos: number, x: number, spr: Rect): Ent | null {
     for (let i = 0; i < ENT_POOL; i++) {
       const e = this.ents[i];
       if (e.active) continue;
@@ -1172,7 +1125,6 @@ export class RunnerEngine {
       e.spr = spr;
       e.alt = null;
       e.flip = false;
-      e.sc = sc;
       e.resolved = false;
       e.hit = false;
       e.slot = 0;
@@ -1180,9 +1132,8 @@ export class RunnerEngine {
       e.phase = Math.random() * 6;
       e.flee = 0;
       e.fx = 0;
-      e.shadow = ((spr.w * sc) / UNIT_PX) * 0.8;
+      e.shadow = Math.round(spr.w * 0.8);
       e.sheep = false;
-      e.bw = 0;
       return e;
     }
     return null;
@@ -1206,34 +1157,28 @@ export class RunnerEngine {
     const r = this.r;
     let spr: Rect;
     let sheep = false;
-    let sc = 1;
     if (kind === Kind.Jump) spr = Math.random() < 0.55 ? r.fence : r.log;
-    else if (kind === Kind.Duck) spr = Math.random() < 0.6 ? r.beam_low : r.branch;
+    else if (kind === Kind.Duck) spr = Math.random() < 0.6 ? r.beam : r.arch;
     else {
       const k = Math.random();
       if (k < 0.35) {
         sheep = true;
-        sc = 1.3;
         spr = Math.random() < 0.5 ? r.sheep_l : r.sheep_r;
-      } else {
-        spr = k < 0.6 ? r.haystack : k < 0.8 ? r.rock : r.cart;
-        sc = spr === r.cart ? 1.05 : 1.15;
-      }
+      } else spr = k < 0.6 ? r.haystack : k < 0.8 ? r.rock : r.cart;
     }
-    const e = this.alloc(kind, pos, lane - 1, spr, sc);
+    const e = this.alloc(kind, pos, lane - 1, spr);
     if (!e) return;
     e.sheep = sheep;
-    if (sheep) e.alt = spr === r.sheep_l ? r.sheep_l_b : r.sheep_r_b;
     if (kind === Kind.Duck) e.shadow = 0; // drawn as a band instead
     if (spr === r.cart) e.flip = Math.random() < 0.5;
   }
 
   private mannaLine(pos: number, lane: number, count: number) {
     for (let i = 0; i < count; i++) {
-      const e = this.alloc(Kind.Manna, pos + i * 1.5, lane - 1, this.r.manna, 1.15);
+      const e = this.alloc(Kind.Manna, pos + i * 1.5, lane - 1, this.r.manna);
       if (!e) return;
-      e.lift = 0.35;
-      e.shadow = 0.32;
+      e.lift = 0.4;
+      e.shadow = 10;
     }
   }
 
@@ -1242,16 +1187,16 @@ export class RunnerEngine {
     const half = this.speed * JUMP_T * 0.5;
     for (let i = 0; i < 5; i++) {
       const f = i / 4; // 0..1 across the arc
-      const e = this.alloc(Kind.Manna, pos - half + f * half * 2, lane - 1, this.r.manna, 1.15);
+      const e = this.alloc(Kind.Manna, pos - half + f * half * 2, lane - 1, this.r.manna);
       if (!e) return;
-      e.lift = 0.35 + 4 * f * (1 - f) * JUMP_H * 0.95;
-      e.shadow = 0.32;
+      e.lift = 0.4 + 4 * f * (1 - f) * JUMP_H * 0.95;
+      e.shadow = 10;
     }
   }
 
-  /** Keeps the track filled with patterns up to the spawn distance. */
+  /** Keeps the track filled with patterns up to just above the screen. */
   private fillTrack() {
-    const horizon = this.dist + Z_SPAWN;
+    const horizon = this.dist + this.zAhead;
     while (this.spawnCursor < horizon) {
       const v = this.speed;
       const start = this.spawnCursor;
@@ -1304,9 +1249,9 @@ export class RunnerEngine {
     }
   }
 
-  /** Lays ground chunks out to the far scenery and dresses each one. */
+  /** Lays ground chunks ahead and dresses each one with scenery. */
   private fillSegments() {
-    const horizon = this.dist + Z_FAR + 6;
+    const horizon = this.dist + this.zAhead + 6;
     while (this.segCursor < horizon) {
       const s = this.segs[this.segHead];
       this.segHead = (this.segHead + 1) % SEGS;
@@ -1320,143 +1265,102 @@ export class RunnerEngine {
       s.variant = (Math.random() * 3) | 0;
       s.start = this.segCursor;
       s.len = kind === Seg.Stream ? STREAM_LEN : kind === Seg.Village ? VILLAGE_LEN : MEADOW_LEN;
+      if (kind === Seg.Stream) this.clearBank(s.start);
       this.lastSeg = kind;
       this.segCursor += s.len;
       this.dress(s);
     }
   }
 
-  private prop(spr: Rect, pos: number, x: number, sc: number, flip = Math.random() < 0.5) {
-    const e = this.alloc(Kind.Prop, pos, x, spr, sc);
-    if (e) e.flip = flip;
+  /** Tall scenery standing just before a stream must not poke over the water. */
+  private clearBank(start: number) {
+    for (let i = 0; i < ENT_POOL; i++) {
+      const e = this.ents[i];
+      if (e.active && e.kind === Kind.Prop && e.pos < start && e.pos + e.spr.h / PXU > start + 2)
+        e.active = false;
+    }
+  }
+
+  private prop(
+    spr: Rect,
+    pos: number,
+    x: number,
+    flip = Math.random() < 0.5,
+    shadow = true,
+  ): Ent | null {
+    const e = this.alloc(Kind.Prop, pos, Math.round(x), spr);
+    if (!e) return null;
+    e.flip = flip;
+    if (!shadow) e.shadow = 0;
     return e;
   }
 
-  /** Scenery for a chunk: rows of props on both sides of the path. */
+  /** Scenery for a chunk: columns of props on both sides of the path. */
   private dress(s: Segment) {
     const r = this.r;
     const village = s.kind === Seg.Village;
-    const end = s.start + s.len - 0.5;
-    if (s.kind === Seg.Stream) {
-      // Reeds and flowers on the banks, clear of the water.
-      for (let side = -1; side <= 1; side += 2) {
-        for (let x = 2.4; x < 9; x += rand(1.2, 2.4)) {
-          this.prop(pick([r.grass, r.flowers, r.grass]), s.start + rand(0.2, 1.2), side * x, 1.2);
-          this.prop(pick([r.grass, r.flowers_pink, r.grass]), end - rand(0.2, 1), side * x, 1.2);
-        }
-      }
-      return;
-    }
+    // Room beside the path that the view can show (with the camera slack).
+    const room = (this.LW >> 1) + CAM_MAX - PATH_HALF;
     for (let side = -1; side <= 1; side += 2) {
-      // Little things right at the path edge.
-      for (let at = s.start + rand(0.5, 2); at < end; at += rand(1.6, 4.2)) {
-        const k = Math.random();
-        const spr =
-          k < 0.3
-            ? r.grass
-            : k < 0.45
-              ? r.flowers
-              : k < 0.58
-                ? r.flowers_yellow
-                : k < 0.7
-                  ? r.flowers_pink
-                  : k < 0.8
-                    ? r.mushrooms
-                    : k < 0.9
-                      ? r.leaves
-                      : r.pebble;
-        this.prop(spr, at, side * rand(1.95, 2.35), 1.2);
-      }
-      // Main row by the path: field fences and walls, or village homes.
-      let at = s.start + rand(0.3, 2.5);
-      while (at < end) {
-        const k = Math.random();
-        let spr: Rect;
-        let sc = 1.5;
-        let x = side * rand(2.9, 3.4);
-        if (village) {
-          if (k < 0.4) {
-            spr = r.cottage;
-            sc = 1.85;
-          } else if (k < 0.6) {
-            spr = r.tent;
-            sc = 1.8;
-          } else if (k < 0.68) {
-            spr = r.well;
-            sc = 1.7;
-          } else if (k < 0.8) {
-            spr = r.bales;
-            sc = 1.5;
-            x = side * rand(2.4, 2.7);
-          } else if (k < 0.9) {
-            spr = r.barrel;
-            sc = 1.5;
-            x = side * rand(2.4, 2.7);
-          } else {
-            spr = r.tree_orange;
-            sc = 2.2;
-          }
-          if (sc > 2) x = side * (2.6 + (spr.w * sc) / UNIT_PX / 2);
-        } else if (k < 0.3) {
-          spr = Math.random() < 0.5 ? r.fence : r.wall;
-          sc = 1.4;
-          x = side * rand(2.45, 2.7);
-        } else if (k < 0.5) {
-          spr = Math.random() < 0.7 ? r.bush : r.bush_orange;
-          sc = 1.6;
-        } else if (k < 0.66) {
-          spr = Math.random() < 0.6 ? r.sheep_graze : pick([r.sheep_l, r.sheep_r]);
-          sc = 1.35;
-        } else if (k < 0.74) {
-          spr = r.stump;
-          sc = 1.4;
-        } else if (k < 0.82) {
-          spr = r.bales;
-          sc = 1.5;
-        } else if (k < 0.86) {
-          spr = r.signpost;
-          sc = 1.5;
-          x = side * rand(2.35, 2.6);
-        } else if (k < 0.9) {
-          spr = r.well;
-          sc = 1.7;
-        } else {
-          spr = pick([r.tree_small, r.tree_yellow]);
-          sc = 2;
-        }
-        const e = this.prop(spr, at, x, sc, spr === r.signpost ? side > 0 : Math.random() < 0.5);
-        if (e && (spr === r.sheep_l || spr === r.sheep_r)) {
-          e.alt = spr === r.sheep_l ? r.sheep_l_b : r.sheep_r_b;
-          e.flip = false;
-        }
-        const depth = spr === r.fence || spr === r.wall ? 0.9 : 1.4;
-        at += ((spr.w * sc) / UNIT_PX) * depth + rand(0.4, 2.2);
-      }
-      // Orchards and woods further out, getting sparser with distance.
-      for (let row = 0; row < 4; row++) {
-        const x0 = 4.6 + row * 2.6;
-        at = s.start + rand(0, 3);
+      // The first column stands right by the path; wide screens get a second.
+      for (let col = 0; col < (room > 90 ? 2 : 1); col++) {
+        let at = s.start + rand(0.5, 3);
+        const end = s.start + s.len - 1;
         while (at < end) {
+          if (s.kind === Seg.Stream) break; // water and banks stay clear
           const k = Math.random();
           let spr: Rect;
-          let sc = 2.2;
-          if (k < 0.42) spr = r.tree_green;
-          else if (k < 0.58) spr = r.tree_tall;
-          else if (k < 0.72) spr = r.tree_orange;
-          else if (k < 0.8) spr = r.tree_yellow;
-          else if (k < 0.9) {
-            spr = Math.random() < 0.6 ? r.bush : r.bush_orange;
-            sc = 1.6;
-          } else {
-            spr = r.sheep_graze;
-            sc = 1.35;
-          }
-          if (village && row === 0 && k < 0.3) {
+          if (village && col === 0) {
+            // Village lane: homes, a well, barrels and hay by the cobbles.
+            if (k < 0.3) spr = r.cottage;
+            else if (k < 0.46) spr = r.tent;
+            else if (k < 0.54) spr = r.well;
+            else if (k < 0.66) spr = r.bales;
+            else if (k < 0.78) spr = r.barrel;
+            else if (k < 0.86) spr = r.signpost;
+            else if (k < 0.93) spr = r.haystack;
+            else spr = r.tree_olive;
+          } else if (k < 0.3) {
+            spr = pick([r.tree_green, r.tree_green, r.tree_olive, r.cypress, r.tree_small]);
+          } else if (k < 0.4) {
+            spr = Math.random() < 0.7 ? r.tree_orange : r.tree_small;
+          } else if (k < 0.54) {
+            spr = Math.random() < 0.6 ? r.bush : r.bush_flower;
+          } else if (k < 0.66) {
+            spr = Math.random() < 0.6 ? r.sheep_graze : pick([r.sheep_l, r.sheep_r]);
+          } else if (k < 0.74) {
+            spr = Math.random() < 0.5 ? r.fence : r.wall;
+          } else if (k < 0.79) {
+            spr = r.stump;
+          } else if (k < 0.84) {
+            spr = Math.random() < 0.5 ? r.bales : r.haystack;
+          } else if (k < 0.86) {
+            spr = r.well;
+          } else if (k < 0.89) {
+            spr = r.signpost;
+          } else if (k < 0.92) {
             spr = r.cottage;
-            sc = 1.85;
+          } else {
+            spr = r.tree_green;
           }
-          this.prop(spr, at, side * (x0 + rand(-0.6, 0.8)), sc * rand(0.92, 1.08));
-          at += rand(2.2, 5.5) + row * 1.2;
+          // Inner edge of the sprite: crowns and roofs may lean over the
+          // verge, ground things keep off the path. Fences and walls meet the
+          // path edge like field boundaries.
+          const tall = spr.h > 56;
+          let inner = PATH_HALF + (tall ? -1 : 5) + rand(0, 6);
+          if (spr === r.fence || spr === r.wall) inner = PATH_HALF + 3;
+          if (village && col === 0) inner += 10; // past the plaza curb
+          if (col === 1) inner = PATH_HALF + 64 + rand(0, 16);
+          const x = side * (inner + spr.w / 2);
+          const e = this.prop(spr, at, x, spr === r.signpost ? side > 0 : Math.random() < 0.5);
+          if (e && (spr === r.sheep_l || spr === r.sheep_r)) {
+            e.sheep = true; // bobs while grazing
+            e.flip = false;
+          }
+          if (e && spr === r.sheep_graze) e.sheep = true;
+          const big = spr === r.cottage || spr === r.tent || spr === r.well;
+          const step = (spr.h * (big ? 0.8 : 0.55)) / PXU + rand(0.8, 3);
+          at += step;
         }
       }
     }
@@ -1468,7 +1372,7 @@ export class RunnerEngine {
     for (let i = 0; i < ENT_POOL; i++) {
       const e = this.ents[i];
       if (!e.active) continue;
-      if (e.pos - this.dist < -Z_BEHIND) e.active = false;
+      if (e.pos - this.dist < -this.zBehind) e.active = false;
       else if (e.flee !== 0) e.fx += e.flee * dt;
     }
   }
@@ -1478,7 +1382,7 @@ export class RunnerEngine {
       const e = this.ents[i];
       if (!e.active) continue;
       const z = e.pos - this.dist;
-      if (z < -Z_BEHIND) {
+      if (z < -this.zBehind) {
         e.active = false;
         continue;
       }
@@ -1494,9 +1398,9 @@ export class RunnerEngine {
             e.active = false;
             this.manna += 1;
             this.score += PTS_MANNA * this.multiplier;
-            const sx = this.CX + (e.x - this.camX) * this.k0;
-            const sy = this.FY - (e.lift + 0.25) * this.k0;
-            this.burst(sx, sy, 7, GOLD, 34, false, 1);
+            const sx = this.CX + e.x * LANE_W - this.camX;
+            const sy = this.FY - 8 - Math.round(e.lift * LIFT);
+            this.burst(sx, sy, 6, GOLD, 26, false, 1);
             this.spawnFlyer(sx, sy);
             if (this.time - this.lastCoinSfx > 0.09) {
               this.lastCoinSfx = this.time;
@@ -1525,19 +1429,17 @@ export class RunnerEngine {
   private knock(e: Ent, dir: number) {
     e.hit = true;
     e.resolved = true;
-    const zc = Math.max(0.6, e.pos - this.dist + CAM_D);
-    const k = this.FX / zc;
-    const sx = this.CX + (e.x - this.camX) * k;
-    const sy = this.hy + this.G / zc - 0.4 * k;
+    const sx = this.CX + e.x * LANE_W - this.camX;
+    const sy = this.rowOf(e.pos) - 12;
     if (e.sheep) {
-      e.flee = dir * 4.5;
+      e.flee = dir * 150;
       e.kind = Kind.Prop;
-      this.burst(sx, sy, 10, WOOL, 50, true, 2);
+      this.burst(sx, sy, 8, WOOL, 40, true, 1);
       return;
     }
     const cols = e.spr === this.r.haystack ? HAY : e.spr === this.r.rock ? GREY : WOOD;
-    this.burst(sx, sy, 26, cols, 85, true, 2);
-    this.burst(sx, sy + 0.3 * k, 10, DUST, 38, true, 2);
+    this.burst(sx, sy, 22, cols, 70, true, 2);
+    this.burst(sx, sy + 6, 8, DUST, 30, true, 1);
     e.active = false;
   }
 
@@ -1553,7 +1455,7 @@ export class RunnerEngine {
         this.score += 30;
         sfx.playBonus();
       }
-    } else if (this.stoneZ > Z_SPAWN) {
+    } else if (this.stoneZ > this.zAhead) {
       this.stoneActive = false;
     }
   }
@@ -1561,33 +1463,30 @@ export class RunnerEngine {
   // ----- Effects -----
 
   private playerX() {
-    return Math.round(this.CX + (this.px - this.camX) * this.k0);
+    return Math.round(this.CX + this.px * LANE_W - this.camX);
   }
 
   private runFrame() {
-    return Math.floor(this.phase) & 3;
+    return Math.floor(this.phase) & 7;
   }
 
   /** Ambience and decorative timers; runs in real time. */
   private updateFx(dtReal: number, dt: number) {
     this.fxTime += dtReal;
     if (this.hitAnim > 0) this.hitAnim -= dt;
-    this.camX += (this.px * CAM_FOLLOW - this.camX) * (1 - Math.exp(-7 * dtReal));
-
-    // Things lying on the ground slide towards the camera with it.
-    const dz = this.dist - this.lastDist;
-    this.lastDist = this.dist;
-    if (dz > 0) {
-      for (let i = 0; i < PARTICLE_POOL; i++) {
-        const p = this.parts[i];
-        if (p.active && p.scroll && !this.push(p, dz)) p.active = false;
-      }
+    this.camX = Math.round(this.px * LANE_W * CAM_FOLLOW);
+    this.scrollPx = Math.round(this.dist * PXU);
+    const scrolled = this.scrollPx - this.lastScrollPx;
+    this.lastScrollPx = this.scrollPx;
+    for (let i = 0; i < PARTICLE_POOL; i++) {
+      const p = this.parts[i];
+      if (p.active && p.scroll) p.y += scrolled;
     }
 
     // Footstep dust on the two contact frames of the run cycle.
     if (this.started && !this.over && this.dying <= 0 && this.py <= 0 && this.slide <= 0) {
       const f = this.runFrame();
-      if (f !== this.lastStep && (f === 0 || f === 2)) this.footDust(f === 0 ? -1 : 1);
+      if (f !== this.lastStep && (f === 0 || f === 4)) this.footDust(f === 0 ? -1 : 1);
       this.lastStep = f;
     }
 
@@ -1596,10 +1495,9 @@ export class RunnerEngine {
       const l = this.leaves[i];
       l.ph += dtReal * 2.2;
       l.x += (l.vx + Math.sin(l.ph) * 10) * dtReal;
-      l.y += dtReal * 6;
-      if (dz > 0 && !this.push(l, dz * 0.8)) l.y = this.LH + 10;
+      l.y += scrolled + dtReal * 9;
       if (l.y > this.LH + 4 || l.x < -6 || l.x > this.LW + 6) {
-        l.y = this.hy + rand(6, (this.FY - this.hy) * 0.45);
+        l.y = this.HZ - rand(6, 40);
         l.x = rand(0, this.LW);
         l.vx = rand(-8, 8);
       }
@@ -1628,18 +1526,6 @@ export class RunnerEngine {
         );
       }
     }
-  }
-
-  /** Moves a screen point lying on the ground `dz` units towards the camera. */
-  private push(p: { x: number; y: number }, dz: number) {
-    const dy = p.y - this.hy;
-    if (dy <= 0.5) return true;
-    const zc = this.G / dy;
-    const zc2 = zc - dz;
-    if (zc2 < 0.4) return false;
-    p.y = this.hy + this.G / zc2;
-    p.x = this.CX + ((p.x - this.CX) * zc) / zc2;
-    return true;
   }
 
   private get mtx() {
@@ -1719,8 +1605,8 @@ export class RunnerEngine {
       const a = Math.random() * Math.PI * 2;
       const v = speed * rand(0.35, 1);
       this.spawnParticle(
-        x + rand(-4, 4),
-        y + rand(-4, 4),
+        x + rand(-3, 3),
+        y + rand(-3, 3),
         Math.cos(a) * v,
         Math.sin(a) * v - speed * 0.4,
         speed * 2.2,
@@ -1736,13 +1622,13 @@ export class RunnerEngine {
     const x = this.playerX();
     for (let i = 0; i < n; i++) {
       this.spawnParticle(
-        x + rand(-14, 14),
-        this.FY - rand(0, 3),
-        rand(-34, 34),
-        rand(-22, -4),
-        44,
+        x + rand(-10, 10),
+        this.FY - rand(0, 2),
+        rand(-22, 22),
+        rand(-14, -2),
+        30,
         rand(0.25, 0.5),
-        Math.random() < 0.4 ? 3 : 2,
+        Math.random() < 0.4 ? 2 : 1,
         pick(DUST),
         true,
       );
@@ -1750,16 +1636,16 @@ export class RunnerEngine {
   }
 
   private footDust(side: number) {
-    const x = this.playerX() + side * 5;
+    const x = this.playerX() + side * 4;
     for (let i = 0; i < 2; i++) {
       this.spawnParticle(
-        x + rand(-2, 2),
+        x + rand(-1, 1),
         this.FY - 1,
-        rand(-12, 12),
-        rand(-16, -5),
-        34,
+        rand(-8, 8),
+        rand(-10, -3),
+        22,
         rand(0.2, 0.35),
-        2,
+        1,
         pick(DUST),
         true,
       );
@@ -1784,7 +1670,7 @@ export class RunnerEngine {
   // ----- Baking -----
 
   private bakeShadow(w: number): HTMLCanvasElement {
-    const h = Math.max(2, Math.round(w / 4));
+    const h = Math.max(3, Math.round(w / 4));
     const c = makeCanvas(w, h);
     const g = ctx2d(c);
     g.fillStyle = "rgba(46, 26, 18, 0.26)";
@@ -1797,16 +1683,53 @@ export class RunnerEngine {
     return c;
   }
 
-  /**
-   * Answer text for one gate sign, rendered once at the device size the sign
-   * has when it reaches David, then drawn smoothly scaled on top of the
-   * upscaled pixel image so it stays crisp in every script.
-   */
+  /** Cream sign board: 0 normal, 1 right answer, 2 wrong answer. */
+  private bakeBoard(kind: number): HTMLCanvasElement {
+    const w = BOARD_W;
+    const h = BOARD_H;
+    const c = makeCanvas(w, h + 1);
+    const g = ctx2d(c);
+    const rim = kind === 1 ? C.green : kind === 2 ? C.redDark : C.outline;
+    const fill = kind === 1 ? "#d9f2c4" : kind === 2 ? "#f6d3c4" : C.cream;
+    // drop shadow
+    g.fillStyle = "rgba(46, 26, 18, 0.35)";
+    g.fillRect(2, h, w - 3, 1);
+    g.fillStyle = rim;
+    g.fillRect(1, 0, w - 2, h);
+    g.fillRect(0, 1, w, h - 2);
+    g.fillStyle = fill;
+    g.fillRect(1, 1, w - 2, h - 2);
+    g.fillStyle = kind === 0 ? C.creamLight : "rgba(255,255,255,0.55)";
+    g.fillRect(2, 1, w - 4, 1);
+    g.fillStyle = kind === 0 ? C.creamShade : "rgba(46,26,18,0.12)";
+    g.fillRect(1, h - 3, w - 2, 2);
+    // nails
+    g.fillStyle = kind === 0 ? "#c0ae89" : rim;
+    g.fillRect(2, 2, 1, 1);
+    g.fillRect(w - 3, 2, 1, 1);
+    if (kind === 1) {
+      g.fillStyle = C.greenLight;
+      g.fillRect(1, 1, w - 2, 1);
+    }
+    return c;
+  }
+
+  /** Shadow band a raised beam casts across its lane. */
+  private bakeBeamShade(): HTMLCanvasElement {
+    const c = makeCanvas(LANE_W - 2, 4);
+    const g = ctx2d(c);
+    g.fillStyle = "rgba(46, 26, 18, 0.24)";
+    g.fillRect(2, 0, LANE_W - 6, 4);
+    g.fillRect(0, 1, LANE_W - 2, 2);
+    return c;
+  }
+
+  /** Answer text for one gate sign, rendered at device resolution. */
   private drawLabel(i: number, text: string) {
+    const S = this.S;
     const c = this.labels[i];
-    const unit = this.k0 * this.S;
-    const w = Math.max(8, Math.round(LABEL_W_U * unit));
-    const h = Math.max(8, Math.round(LABEL_H_U * unit));
+    const w = (BOARD_W - 4) * S;
+    const h = (BOARD_H - 5) * S;
     c.width = w;
     c.height = h;
     const g = c.getContext("2d");
@@ -1821,9 +1744,9 @@ export class RunnerEngine {
     const words = cjk ? Array.from(text) : text.split(/\s+/);
     const join = cjk ? "" : " ";
     let lines: string[] = [text];
-    let size = h * 0.62;
-    const minSize = h * 0.3;
-    for (; size >= minSize; size -= h * 0.02) {
+    let size = 8 * S;
+    const minSize = 4.5 * S;
+    for (; size >= minSize; size -= 0.25 * S) {
       g.font = `700 ${size}px ${PIXEL_FONT_STACK}`;
       if (g.measureText(text).width <= w) {
         lines = [text];
@@ -1853,161 +1776,410 @@ export class RunnerEngine {
       lines = [text];
     }
     const lh = size * 1.02;
-    const y0 = h / 2 - ((lines.length - 1) * lh) / 2 + size * 0.04;
+    const y0 = h / 2 - ((lines.length - 1) * lh) / 2 + S * 0.25;
     for (let k = 0; k < lines.length; k++) g.fillText(lines[k], w / 2, y0 + k * lh, w);
+  }
+
+  // ----- Ground chunks -----
+
+  private buildGround() {
+    const W = this.GW;
+    this.meadowC = [0, 1, 2].map((v) => this.paintChunk(Seg.Meadow, v, MEADOW_LEN * PXU, W, 0));
+    this.streamC = [0, 1].map((f) => this.paintChunk(Seg.Stream, 0, STREAM_LEN * PXU, W, f));
+    this.villageC = this.paintChunk(Seg.Village, 0, VILLAGE_LEN * PXU, W, 0);
+  }
+
+  private paintChunk(
+    kind: Seg,
+    variant: number,
+    H: number,
+    W: number,
+    frame: number,
+  ): HTMLCanvasElement {
+    const c = makeCanvas(W, H);
+    const g = ctx2d(c);
+    const im = g.createImageData(W, H);
+    const d = im.data;
+    const seed = 17 + variant * 101 + kind * 7;
+    const rnd = seeded(seed * 31 + 5);
+    const cx = W >> 1;
+    const col = (hex: string) => rgb(hex);
+    const P = {
+      grass: col(C.grass),
+      grassDark: col(C.grassDark),
+      grassLight: col(C.grassLight),
+      rim: col(C.grassRim),
+      sand: col(C.sand),
+      sandLight: col(C.sandLight),
+      sandDark: col(C.sandDark),
+      sandEdge: col(C.sandEdge),
+      water: col(C.water),
+      waterDeep: col(C.waterDeep),
+      waterLight: col(C.waterLight),
+      foam: col(C.foam),
+      dirt: col(C.dirt),
+      dirtDark: col(C.dirtDark),
+      dirtDeep: col(C.dirtDeep),
+      outline: col(C.outline),
+      curb: col(C.curb),
+      curbDark: col(C.curbDark),
+      curbLine: col(C.curbLine),
+      tuft: col(C.tuft),
+    };
+    const put = (x: number, y: number, p: [number, number, number]) => {
+      if (x < 0 || y < 0 || x >= W || y >= H) return;
+      const o = (y * W + x) * 4;
+      d[o] = p[0];
+      d[o + 1] = p[1];
+      d[o + 2] = p[2];
+      d[o + 3] = 255;
+    };
+    // Stream band rows.
+    const w0 = 24;
+    const w1 = H - 20;
+    // Village plaza.
+    const plazaHalf = PATH_HALF + 12;
+    const pz0 = 28;
+    const pz1 = H - 28;
+    const cob = this.cobble;
+
+    for (let y = 0; y < H; y++) {
+      const edge = Math.min(y, H - 1 - y);
+      const fade = clamp((edge - 4) / 10, 0, 1); // patches never touch chunk edges
+      const xl = cx - PATH_HALF - FRINGE[y & 15];
+      const xr = cx + PATH_HALF + FRINGE[(y + 6) & 15];
+      for (let x = 0; x < W; x++) {
+        let p = P.grass;
+        const onPath = x >= xl && x <= xr;
+        if (onPath) {
+          const n = vnoise(x / 9, y / 6, seed + 3);
+          p = P.sand;
+          if ((n - 0.5) * fade > 0.2) p = P.sandLight;
+          else if ((n - 0.5) * fade < -0.25) p = P.sandDark;
+          if (x === xl || x === xr) p = P.sandEdge;
+          if (hash2(x, y, seed + 9) < 0.012 * fade) p = P.sandDark;
+        } else {
+          const n = vnoise(x / 15, y / 10, seed);
+          const m = (n - 0.5) * fade;
+          if (m > 0.16) p = P.grassDark;
+          else if (m < -0.19) p = P.grassLight;
+          if (x === xl - 1 || x === xr + 1) p = P.rim;
+        }
+        if (kind === Seg.Village && y >= pz0 && y < pz1) {
+          // Rounded cobbled plaza with a curb.
+          const ax = Math.abs(x - cx + 0.5);
+          const rr = 7;
+          let inside = ax <= plazaHalf;
+          let dEdge = plazaHalf - ax;
+          const cy = y < pz0 + rr ? pz0 + rr : y >= pz1 - rr ? pz1 - 1 - rr : -1;
+          if (cy >= 0 && ax > plazaHalf - rr) {
+            const ddx = ax - (plazaHalf - rr);
+            const ddy = y - cy;
+            const dd = Math.sqrt(ddx * ddx + ddy * ddy);
+            inside = dd <= rr;
+            dEdge = rr - dd;
+          } else {
+            dEdge = Math.min(dEdge, y - pz0, pz1 - 1 - y);
+          }
+          if (inside) {
+            if (dEdge < 1) p = P.curbLine;
+            else if (dEdge < 3) p = y > (pz0 + pz1) / 2 ? P.curbDark : P.curb;
+            else if (cob) {
+              const tx = ((x % cob.width) + cob.width) % cob.width;
+              const ty = y % cob.height;
+              const o = (ty * cob.width + tx) * 4;
+              p = [cob.data[o], cob.data[o + 1], cob.data[o + 2]];
+            } else p = P.curb;
+          } else if (dEdge > -2 && dEdge < 0 && !onPath) {
+            p = P.grassDark; // the curb's shadow on the grass
+          }
+        }
+        if (kind === Seg.Stream && y >= w0 - 1 && y <= w1) {
+          if (y === w0 - 1) p = P.outline;
+          else if (y < w0 + 3) p = y === w0 ? P.dirt : y === w0 + 1 ? P.dirtDark : P.dirtDeep;
+          else if (y === w1) p = P.outline;
+          else {
+            // Water: darker under the far bank, wavy highlights, sparkles.
+            p = y < w0 + 6 ? P.waterDeep : P.water;
+            const wy = y - w0;
+            const ph = frame * 3;
+            if (wy > 6 && wy % 5 === 2) {
+              const k = Math.floor((x + ph + (wy % 2) * 7 + Math.floor(wy / 5) * 13) / 11);
+              const lx = (x + ph + (wy % 2) * 7 + Math.floor(wy / 5) * 13) % 11;
+              if (lx < 4 && hash2(k, wy, seed) < 0.7) p = P.waterLight;
+            }
+            if (wy > 7 && hash2(x, y + frame * 3, seed + 1) < 0.006) p = P.foam;
+            if (y === w1 - 1) p = P.foam; // foam line along the near bank
+          }
+        }
+        put(x, y, p);
+      }
+    }
+    g.putImageData(im, 0, 0);
+
+    // Tufts, tiny flowers and pebbles (flat decoration baked into the chunk).
+    const isPath = (x: number, y: number) => {
+      const yy = ((y % 16) + 16) % 16;
+      return (
+        x >= cx - PATH_HALF - 3 - FRINGE[yy] && x <= cx + PATH_HALF + 3 + FRINGE[(yy + 6) & 15]
+      );
+    };
+    const blocked = (x: number, y: number) => {
+      if (kind === Seg.Stream && y > w0 - 8 && y < w1 + 6) return true;
+      if (kind === Seg.Village && y > pz0 - 4 && y < pz1 + 4 && Math.abs(x - cx) < plazaHalf + 6)
+        return true;
+      return false;
+    };
+    const tufts = Math.round((W * H) / (variant === 1 ? 170 : 230));
+    for (let i = 0; i < tufts; i++) {
+      const x = Math.floor(rnd() * W);
+      const y = 6 + Math.floor(rnd() * (H - 12));
+      if (isPath(x, y) || isPath(x + 5, y) || blocked(x, y)) continue;
+      const t = rnd();
+      g.fillStyle = C.tuft;
+      if (t < 0.55) {
+        // Small "v v" tuft.
+        g.fillRect(x, y, 1, 2);
+        g.fillRect(x + 2, y - 1, 1, 3);
+        g.fillRect(x + 4, y, 1, 2);
+        g.fillRect(x + 1, y + 2, 3, 1);
+      } else if (t < 0.8) {
+        g.fillRect(x, y, 1, 1);
+        g.fillRect(x + 1, y + 1, 1, 1);
+        g.fillRect(x + 2, y, 1, 1);
+      } else {
+        g.fillStyle = C.tuftLight;
+        g.fillRect(x, y, 2, 1);
+        g.fillRect(x + 3, y + 1, 1, 1);
+      }
+    }
+    // Tiny flowers.
+    const flowers = Math.round((W * H) / (variant === 2 ? 260 : 700));
+    for (let i = 0; i < flowers; i++) {
+      const x = 2 + Math.floor(rnd() * (W - 4));
+      const y = 6 + Math.floor(rnd() * (H - 12));
+      if (isPath(x, y) || blocked(x, y)) continue;
+      g.fillStyle = FLOWER_COLS[(rnd() * FLOWER_COLS.length) | 0];
+      g.fillRect(x - 1, y, 3, 1);
+      g.fillRect(x, y - 1, 1, 3);
+      g.fillStyle = "#f8bd3a";
+      g.fillRect(x, y, 1, 1);
+    }
+    // Pebbles on the path.
+    const pebbles = Math.round(H / 7);
+    for (let i = 0; i < pebbles; i++) {
+      const x = cx - PATH_HALF + 6 + Math.floor(rnd() * (PATH_HALF * 2 - 12));
+      const y = 4 + Math.floor(rnd() * (H - 8));
+      if (blocked(x, y)) continue;
+      g.fillStyle = rnd() < 0.5 ? C.pebble : C.pebbleGrey;
+      g.fillRect(x, y, 2, 1);
+      g.fillStyle = C.sandDark;
+      g.fillRect(x, y + 1, 2, 1);
+    }
+    // Flower clumps and small sprites.
+    const r = this.r;
+    const decos = [
+      r.flowers,
+      r.flowers_pink,
+      r.flowers_yellow,
+      r.grass,
+      r.mushrooms,
+      r.leaves,
+      r.grass,
+    ];
+    const nd = Math.round((W * H) / 4200) + (variant === 2 ? 4 : 0);
+    for (let i = 0; i < nd; i++) {
+      const s = decos[(rnd() * decos.length) | 0];
+      const x = Math.floor(rnd() * (W - s.w));
+      const y = 8 + Math.floor(rnd() * (H - 16 - s.h));
+      let ok = true;
+      for (let yy = y; yy < y + s.h && ok; yy += 3)
+        if (
+          isPath(x, yy) ||
+          isPath(x + s.w, yy) ||
+          blocked(x, yy) ||
+          blocked(x + s.w, yy) ||
+          blocked(x, y + s.h)
+        )
+          ok = false;
+      if (!ok) continue;
+      g.drawImage(this.atlas, s.x, s.y, s.w, s.h, x, y, s.w, s.h);
+    }
+
+    if (kind === Seg.Stream) this.paintBridge(g, W, w0, w1, rnd);
+    return c;
+  }
+
+  private paintBridge(
+    g: CanvasRenderingContext2D,
+    W: number,
+    w0: number,
+    w1: number,
+    rnd: () => number,
+  ) {
+    const cx = W >> 1;
+    const x0 = cx - PATH_HALF - 4;
+    const x1 = cx + PATH_HALF + 4;
+    const y0 = w0 - 6;
+    const y1 = w1 + 5;
+    // Lily pads and stones in the water, away from the bridge.
+    const lily = this.r.lily;
+    const rr = seeded(99);
+    for (let i = 0; i < Math.round(W / 50); i++) {
+      const left = rr() < 0.5;
+      const span = x0 - 10 - lily.w;
+      if (span < 4) break;
+      const x = left ? 4 + Math.floor(rr() * span) : x1 + 6 + Math.floor(rr() * span);
+      const y = w0 + 6 + Math.floor(rr() * (w1 - w0 - 8 - lily.h));
+      g.drawImage(this.atlas, lily.x, lily.y, lily.w, lily.h, x, y, lily.w, lily.h);
+    }
+    // Shadow of the bridge on the water.
+    g.fillStyle = C.waterDeep;
+    g.fillRect(x0 - 3, w0 + 3, 3, w1 - w0 - 3);
+    g.fillRect(x1 + 1, w0 + 3, 4, w1 - w0 - 3);
+    // Deck: planks across the travel direction.
+    g.fillStyle = C.outline;
+    g.fillRect(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+    for (let y = y0 + 1; y < y1; y += 4) {
+      g.fillStyle = ((y - y0) >> 2) % 2 ? C.plank : C.plankDark;
+      g.fillRect(x0 + 1, y, x1 - x0 - 1, 3);
+      g.fillStyle = C.plankLight;
+      g.fillRect(x0 + 1 + Math.floor(rnd() * 20), y, 6 + Math.floor(rnd() * 10), 1);
+      g.fillStyle = C.dirtDeep;
+      g.fillRect(x0 + 1, y + 3, x1 - x0 - 1, 1);
+      // nails
+      g.fillStyle = C.outline;
+      g.fillRect(x0 + 5, y + 1, 1, 1);
+      g.fillRect(x1 - 5, y + 1, 1, 1);
+    }
+    // Rails with posts on both sides.
+    for (const rx of [x0 - 2, x1 - 1]) {
+      g.fillStyle = C.outline;
+      g.fillRect(rx - 1, y0 - 2, 5, y1 - y0 + 5);
+      g.fillStyle = C.dirtDark;
+      g.fillRect(rx, y0 - 1, 3, y1 - y0 + 3);
+      g.fillStyle = C.plankLight;
+      g.fillRect(rx, y0 - 1, 1, y1 - y0 + 3);
+      for (const py of [y0 - 3, Math.round((y0 + y1) / 2) - 2, y1 - 2]) {
+        g.fillStyle = C.outline;
+        g.fillRect(rx - 2, py, 7, 7);
+        g.fillStyle = C.dirtDeep;
+        g.fillRect(rx - 1, py + 1, 5, 5);
+        g.fillStyle = C.plankLight;
+        g.fillRect(rx - 1, py + 1, 5, 2);
+      }
+    }
   }
 
   // ----- Rendering -----
 
-  private fogLevel(z: number) {
-    const f = (z - FOG_NEAR) / (FOG_FAR - FOG_NEAR);
-    if (f <= 0) return 0;
-    return Math.min(FOGN - 1, Math.round(f * (FOGN - 1)));
+  private segCanvas(s: Segment): HTMLCanvasElement | null {
+    if (s.kind === Seg.Stream) return this.streamC[(this.fxTime * 2.5) & 1] ?? null;
+    if (s.kind === Seg.Village) return this.villageC;
+    return this.meadowC[s.variant] ?? null;
   }
 
-  private texFor(s: Segment): GroundTex {
-    if (s.kind === Seg.Stream) return this.ground.stream[Math.floor(this.fxTime * 2.5) & 1];
-    if (s.kind === Seg.Village) return this.ground.village;
-    return this.ground.meadow[s.variant];
+  /** Screen row of a track position's ground contact (before the crest). */
+  private rowOf(pos: number) {
+    return this.FY - (Math.round(pos * PXU) - this.scrollPx);
   }
 
-  /** Mode-7 floor: each row samples the chunk texture at its depth. */
-  private drawGround() {
-    const img = this.groundImg;
-    if (!img) return;
-    const out = this.groundU32;
-    const LW = this.LW;
-    const y0 = this.hy + 1;
-    const rows = img.height;
-    const G = this.G;
-    const FX = this.FX;
-    const pals = this.pals;
-    const haze = this.hazeU32;
-    let o = 0;
-    for (let r = 0; r < rows; r++) {
-      const y = y0 + r;
-      const zc = G / (y + 0.5 - this.hy);
-      const z = zc - CAM_D;
-      const fog = (z - FOG_NEAR) / (FOG_FAR - FOG_NEAR);
-      if (fog >= 1) {
-        out.fill(haze, o, o + LW);
-        o += LW;
-        continue;
-      }
-      const pos = this.dist + z;
-      const k = FX / zc;
-      const tpp = TEX_PU / k;
-      const L = tpp < 1.5 ? 0 : tpp < 3 ? 1 : tpp < 6 ? 2 : 3;
-      // Chunk under this row.
-      let tex: GroundTex = this.ground.meadow[0];
-      let rel = -1;
-      for (let i = 0; i < SEGS; i++) {
-        const s = this.segs[i];
-        if (pos >= s.start && pos < s.start + s.len) {
-          tex = this.texFor(s);
-          rel = pos - s.start;
-          break;
-        }
-      }
-      const mw = TEX_W >> L;
-      const mh = tex.h >> L;
-      if (rel < 0) rel = ((pos % MEADOW_LEN) + MEADOW_LEN) % MEADOW_LEN;
-      let v = Math.floor(rel * TEX_PU) >> L;
-      if (v < 0) v = 0;
-      else if (v >= mh) v = mh - 1;
-      const mip = tex.mips[L];
-      const rowOff = v * mw;
-      const stripe = Math.floor(pos / STRIPE) & 1;
-      const fl = fog <= 0 ? 0 : fog * (FOGN - 1);
-      const fl0 = Math.floor(fl);
-      const frac16 = (fl - fl0) * 16;
-      const pa = (fl0 * 2 + stripe) * 256;
-      const pb = (Math.min(FOGN - 1, fl0 + 1) * 2 + stripe) * 256;
-      const tpu = TEX_PU >> L;
-      const du = tpu / k;
-      let u = ((0.5 - this.CX) / k + this.camX + TEX_UNITS / 2) * tpu;
-      const bandW = (BAND_W * TEX_PU) >> L;
-      const bandR = ((BAND_IN + TEX_UNITS / 2) * TEX_PU) >> L;
-      const by = (y & 3) * 4;
-      for (let x = 0; x < LW; x++, u += du) {
-        let ui = Math.floor(u);
-        if (ui >= mw) ui = bandR + ((ui - bandR) % bandW);
-        else if (ui < 0) ui = ((ui % bandW) + bandW) % bandW;
-        const idx = mip[rowOff + ui];
-        out[o++] = frac16 > BAYER4[by + (x & 3)] ? pals[pb + idx] : pals[pa + idx];
-      }
-    }
-    this.g.putImageData(img, 0, y0);
+  /** How far a thing at ground row `row` is sunk behind the crest, in px. */
+  private sinkOf(row: number) {
+    return row < this.HZ ? Math.round((this.HZ - row) * SINK) : 0;
   }
 
-  /** Sky, clouds and hills above the horizon, with parallax. */
-  private drawBackdrop() {
-    const bd = this.backdrop;
-    if (!bd) return;
-    const g = this.g;
-    g.drawImage(bd.sky, 0, 0);
-    this.tile(bd.clouds, this.fxTime * 2.2 + this.camX * 2, Math.round(this.hy * 0.06));
-    this.tile(bd.far, this.fxTime * 0.35 + this.camX * 5, this.hy + 1 - bd.far.height);
-    this.tile(bd.mid, this.fxTime * 0.9 + this.camX * 11, this.hy + 1 - bd.mid.height);
-  }
+  /** Rows at or below `clip` stay hidden (the meadow crest in front). */
+  private clip = 1e9;
 
-  private tile(c: HTMLCanvasElement, off: number, y: number) {
-    const w = c.width;
-    const x = -(((Math.round(off) % w) + w) % w);
-    this.g.drawImage(c, x, y);
-    if (x + w < this.LW) this.g.drawImage(c, x + w, y);
-  }
-
-  private drawSpr(
-    s: Rect,
-    cx: number,
-    bottom: number,
-    scale: number,
-    flip: boolean,
-    lvl: number,
-    sy = 0,
-    sh = s.h,
-  ) {
-    const q = qscale(scale);
-    const w = Math.max(1, Math.round(s.w * q));
-    const h = Math.max(1, Math.round(sh * q));
-    const x = Math.round(cx - w / 2);
-    const y = Math.round(bottom) - h;
-    if (flip)
-      this.g.drawImage(this.flipFog[lvl], this.atlasW - s.x - s.w, s.y + sy, s.w, sh, x, y, w, h);
-    else this.g.drawImage(this.atlasFog[lvl], s.x, s.y + sy, s.w, sh, x, y, w, h);
+  private drawSpr(s: Rect, x: number, y: number, flip: boolean) {
+    const h = Math.min(s.h, this.clip - y);
+    if (h <= 0) return;
+    if (flip) this.g.drawImage(this.flipped, this.atlasW - s.x - s.w, s.y, s.w, h, x, y, s.w, h);
+    else this.g.drawImage(this.atlas, s.x, s.y, s.w, h, x, y, s.w, h);
   }
 
   private drawShadow(cx: number, base: number, w: number) {
-    const sh = this.shadows[Math.min(160, Math.max(3, Math.round(w)))];
-    this.g.drawImage(sh, Math.round(cx - sh.width / 2), Math.round(base - sh.height / 2));
+    const sh = this.shadows[Math.min(80, Math.max(4, w))];
+    this.g.drawImage(sh, Math.round(cx - sh.width / 2), Math.round(base - sh.height / 2 - 1));
+  }
+
+  /** Draws a horizontally tiling layer scrolled by `off` px. */
+  private tile(c: HTMLCanvasElement, y: number, off: number) {
+    const w = c.width;
+    const x0 = -((((Math.round(off) % w) + w) % w));
+    this.g.drawImage(c, x0, y);
+    if (x0 + w < this.LW) this.g.drawImage(c, x0 + w, y);
+  }
+
+  /** Sort key: the ground row; raised things passing over David draw after him. */
+  private keyOf(e: Ent) {
+    const y = this.rowOf(e.pos);
+    // Beams draw over David a few rows early so he visibly ducks *under* them.
+    if (e.kind === Kind.Duck) return y + 8;
+    return e.kind === Kind.Gate ? y + 0.75 : y;
   }
 
   private render() {
     const g = this.g;
     const LW = this.LW;
     const LH = this.LH;
+    const HZ = this.HZ;
+    const cam = this.camX;
+    this.scrollPx = Math.round(this.dist * PXU);
     g.imageSmoothingEnabled = false;
     g.globalAlpha = 1;
+    this.clip = 1e9;
 
-    this.drawGround();
-    this.drawBackdrop();
+    // Ground chunks, from the crest down.
+    g.fillStyle = C.grass;
+    g.fillRect(0, HZ, LW, LH - HZ);
+    const gx = this.CX - (this.GW >> 1) - cam;
+    for (let i = 0; i < SEGS; i++) {
+      const s = this.segs[i];
+      if (s.start < -1e8) continue;
+      const bottom = this.rowOf(s.start);
+      const top = bottom - s.len * PXU;
+      if (bottom <= HZ || top > LH) continue;
+      const c = this.segCanvas(s);
+      if (!c) continue;
+      if (top >= HZ) g.drawImage(c, gx, top);
+      else {
+        const cut = HZ - top;
+        g.drawImage(c, 0, cut, c.width, c.height - cut, gx, HZ, c.width, c.height - cut);
+      }
+    }
 
-    // Collect visible entities and sort them far to near.
+    // Backdrop above the horizon: each layer slides at its own rate.
+    const bd = this.backdrop;
+    if (bd) {
+      const t = this.fxTime;
+      g.drawImage(bd.sky, 0, 0);
+      this.tile(bd.clouds, bd.cloudsY, t * 2.2 + cam * 0.08);
+      this.tile(bd.far, bd.farY, t * 0.35 + cam * 0.18 + 40);
+      this.tile(bd.mid, bd.midY, t * 0.7 + cam * 0.4 + 90);
+      this.tile(bd.wood, bd.woodY, cam * 0.7 + 30);
+    }
+    // The meadow crest: a bright rim right under the dark treeline.
+    g.fillStyle = C.grassRim;
+    g.fillRect(0, HZ, LW, 1);
+    g.fillStyle = C.sandLight;
+    g.fillRect(this.CX - PATH_HALF - cam, HZ, PATH_HALF * 2 + 1, 1);
+
+    // Collect and sort visible entities by ground row.
     let n = 0;
     for (let i = 0; i < ENT_POOL; i++) {
       const e = this.ents[i];
       if (!e.active) continue;
-      const z = e.pos - this.dist;
-      if (z < -Z_BEHIND || z > Z_FAR + 2) continue;
-      e.key = z;
+      const y = this.rowOf(e.pos);
+      if (this.sinkOf(y) >= e.spr.h + e.lift * LIFT || y - e.spr.h - 40 > LH) continue;
       this.drawList[n++] = e;
     }
     for (let i = 1; i < n; i++) {
       const e = this.drawList[i];
-      const k = e.key;
+      const k = this.keyOf(e);
       let j = i - 1;
-      while (j >= 0 && this.drawList[j].key < k) {
+      while (j >= 0 && this.keyOf(this.drawList[j]) > k) {
         this.drawList[j + 1] = this.drawList[j];
         j--;
       }
@@ -2018,50 +2190,47 @@ export class RunnerEngine {
     // Ground shadows first so nothing stands on another thing's shadow.
     for (let i = 0; i < n; i++) {
       const e = this.drawList[i];
-      const zc = e.key + CAM_D;
-      if (zc < 0.6 || e.key > Z_SPAWN + 6) continue;
-      const k = this.FX / zc;
-      const gy = this.hy + this.G / zc;
-      const cx = this.CX + (e.x + e.fx - this.camX) * k;
+      const base = this.rowOf(e.pos);
+      if (base < HZ + 3) continue;
+      const cx = this.entX(e);
       if (e.kind === Kind.Duck) {
-        g.fillStyle = SHADE;
-        const w = Math.round(1.02 * k);
-        const h = Math.max(1, Math.round(0.16 * k));
-        g.fillRect(Math.round(cx - w / 2), Math.round(gy - h / 2), w, h);
-      } else if (e.shadow > 0 && e.kind !== Kind.Prop) {
-        const lift = e.kind === Kind.Manna ? clamp(1 - e.lift / 2.2, 0.4, 1) : 1;
-        this.drawShadow(cx, gy, e.shadow * k * lift);
-      }
+        g.drawImage(this.beamShade, cx - ((LANE_W - 2) >> 1), base - 10);
+      } else if (e.shadow > 0) this.drawShadow(cx, base, e.shadow);
     }
-    const lift = Math.round(this.py * this.k0);
+    // David's shadow stays on the ground and shrinks as he rises.
+    const davidLift = Math.round(this.py * LIFT);
     const dx = this.playerX();
-    this.drawShadow(dx, this.FY - 1, this.k0 * (0.7 - Math.min(0.3, this.py * 0.2)));
+    this.drawShadow(dx, this.FY, 24 - Math.round(davidLift * 0.3));
 
+    const airborne = this.py > 0.15;
+    const davidKey = airborne ? this.FY + 40 : this.FY + 0.5;
     let davidDrawn = false;
     for (let i = 0; i < n; i++) {
       const e = this.drawList[i];
-      if (!davidDrawn && e.key < 0) {
-        this.drawDavid(dx, lift);
+      if (!davidDrawn && this.keyOf(e) > davidKey) {
+        this.drawDavid(dx, davidLift);
         davidDrawn = true;
       }
       this.drawEnt(e);
     }
-    if (!davidDrawn) this.drawDavid(dx, lift);
-    g.globalAlpha = 1;
+    this.clip = 1e9;
+    if (!davidDrawn) this.drawDavid(dx, davidLift);
 
     // Sling stone.
     if (this.stoneActive) {
-      const zc = this.stoneZ + CAM_D;
-      const k = this.FX / zc;
-      const sx = Math.round(this.CX + (this.stoneX - this.camX) * k);
-      const sy = Math.round(this.hy + this.G / zc - 0.85 * k);
-      const s = Math.max(1, Math.round(0.07 * k));
-      g.fillStyle = C.outline;
-      g.fillRect(sx - s - 1, sy - s - 1, s * 2 + 2, s * 2 + 2);
-      g.fillStyle = C.stone;
-      g.fillRect(sx - s, sy - s, s * 2, s * 2);
-      g.fillStyle = C.stoneLight;
-      g.fillRect(sx - s, sy - s, s, s);
+      const sx = Math.round(this.CX + this.stoneX * LANE_W - cam);
+      const sy = Math.round(this.FY - 40 - this.stoneZ * PXU);
+      if (sy > HZ + 2) {
+        g.fillStyle = C.outline;
+        g.fillRect(sx - 2, sy - 1, 5, 4);
+        g.fillRect(sx - 1, sy - 2, 3, 6);
+        g.fillStyle = C.stone;
+        g.fillRect(sx - 1, sy - 1, 3, 3);
+        g.fillStyle = C.stoneLight;
+        g.fillRect(sx - 1, sy - 1, 1, 1);
+        g.fillStyle = "rgba(255,250,240,0.6)";
+        g.fillRect(sx, sy + 4, 1, 5);
+      }
     }
 
     // Particles, leaves, manna flyers.
@@ -2077,16 +2246,19 @@ export class RunnerEngine {
       g.fillStyle = l.col;
       const x = Math.round(l.x);
       const y = Math.round(l.y);
-      const s = l.y > this.hy + (this.FY - this.hy) * 0.5 ? 2 : 1;
-      if (Math.sin(l.ph * 1.7) > 0) g.fillRect(x, y, 2 * s, s);
-      else g.fillRect(x, y, s, 2 * s);
+      if (Math.sin(l.ph * 1.7) > 0) g.fillRect(x, y, 2, 1);
+      else g.fillRect(x, y, 1, 2);
     }
     const mr = this.r.manna;
     for (let i = 0; i < FLYERS; i++) {
       const f = this.flyers[i];
       if (!f.active) continue;
-      const y = this.flyerY(f, f.t);
-      this.drawSpr(mr, this.flyerX(f, f.t), y + mr.h / 2, 1, false, 0);
+      this.drawSpr(
+        mr,
+        Math.round(this.flyerX(f, f.t) - mr.w / 2),
+        Math.round(this.flyerY(f, f.t) - mr.h / 2),
+        false,
+      );
     }
 
     // Upscale to the screen.
@@ -2105,19 +2277,22 @@ export class RunnerEngine {
     ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
     ctx.drawImage(this.lo, 0, 0, LW, LH, ox, oy, LW * S, LH * S);
 
-    // Crisp gate texts on top.
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
+    // Crisp gate texts on top (cropped while the gate is still behind the crest).
     for (let i = 0; i < this.drawN; i++) {
       const e = this.drawList[i];
-      if (e.kind !== Kind.Gate || e.bw < 7) continue;
-      let fade = e.resolved && e.hit ? Math.max(0, 1 - e.t / 0.45) : 1;
-      if (e.key < 0) fade *= clamp(1 + e.key / 1.6, 0, 1);
+      if (e.kind !== Kind.Gate) continue;
+      const fade = e.resolved && e.hit ? Math.max(0, 1 - e.t / 0.45) : 1;
       if (fade <= 0) continue;
+      const row = this.rowOf(e.pos);
+      const bx = this.entX(e) - (BOARD_W >> 1) + 2;
+      const sk = this.sinkOf(row);
+      const by = (sk > 0 ? this.HZ + sk : row) - e.spr.h + 1 + BOARD_TOP + 2;
+      const lab = this.labels[e.slot];
+      const vis = row < HZ ? Math.min(lab.height, (HZ - by) * S) : lab.height;
+      if (vis <= 0) continue;
       ctx.globalAlpha = fade;
-      ctx.drawImage(this.labels[e.slot], ox + e.bx * S, oy + e.by * S, e.bw * S, e.bh * S);
+      ctx.drawImage(lab, 0, 0, lab.width, vis, ox + bx * S, oy + by * S, lab.width, vis);
     }
-    ctx.imageSmoothingEnabled = false;
     ctx.globalAlpha = 1;
 
     if (this.goldFlash > 0) {
@@ -2133,205 +2308,81 @@ export class RunnerEngine {
     ctx.globalAlpha = 1;
   }
 
+  private entX(e: Ent) {
+    if (e.kind === Kind.Prop) return Math.round(this.CX + e.x + e.fx - this.camX);
+    return Math.round(this.CX + e.x * LANE_W + e.fx - this.camX);
+  }
+
   private drawEnt(e: Ent) {
     const g = this.g;
-    const z = e.key;
-    const zc = z + CAM_D;
-    if (zc < 0.6) return;
-    const k = this.FX / zc;
-    const gy = this.hy + this.G / zc;
-    const cx = this.CX + (e.x + e.fx - this.camX) * k;
-    const scale = (k * e.sc) / UNIT_PX;
-    const halfW = (e.spr.w * scale) / 2 + 2;
-    if (cx + halfW < 0 || cx - halfW > this.LW) return;
-    if (gy - e.spr.h * scale > this.LH) return;
-    let alpha = 1;
-    if (z < 0) alpha = clamp(1 + z / 1.6, 0, 1);
-    if (alpha <= 0.02) return;
-    const lvl = this.fogLevel(z);
-    g.globalAlpha = alpha;
+    const row = this.rowOf(e.pos);
+    // Beyond the crest: sunk behind it and cropped at the horizon row.
+    const sink = this.sinkOf(row);
+    this.clip = sink > 0 ? this.HZ : 1e9;
+    const base = sink > 0 ? this.HZ + sink : row;
+    const cx = this.entX(e);
     let spr = e.spr;
+    let y = base - spr.h + 1;
     switch (e.kind) {
       case Kind.Manna: {
-        const bob = Math.sin(this.fxTime * 5 + e.phase) * 0.05;
-        const bottom = gy - (e.lift + bob) * k + spr.h * qscale(scale) * 0.5;
-        this.drawSpr(spr, cx, bottom, scale, false, lvl);
+        const bob = Math.sin(this.fxTime * 5 + e.phase) > 0 ? 1 : 0;
+        y = base - spr.h - Math.round(e.lift * LIFT) - bob + 2;
+        this.drawSpr(spr, cx - (spr.w >> 1), y, false);
         // Twinkle.
-        if ((this.fxTime * 3 + e.phase) % 2 < 0.25 && lvl < 3) {
-          const p = Math.max(1, Math.round(k / 40));
-          const tx = Math.round(cx + spr.w * qscale(scale) * 0.22);
-          const ty = Math.round(bottom - spr.h * qscale(scale) * 0.8);
+        if (sink === 0 && (this.fxTime * 3 + e.phase) % 2 < 0.25) {
           g.fillStyle = C.creamLight;
-          g.fillRect(tx, ty - p, p, p * 3);
-          g.fillRect(tx - p, ty, p * 3, p);
+          g.fillRect(cx + 4, y + 1, 1, 1);
+          g.fillRect(cx + 3, y + 2, 3, 1);
+          g.fillRect(cx + 4, y + 3, 1, 1);
         }
-        break;
+        return;
       }
       case Kind.Gate: {
         const lit = e.resolved && !e.hit;
         const fade = e.resolved && e.hit ? Math.max(0.35, 1 - e.t / 0.6) : 1;
-        g.globalAlpha = alpha * fade;
-        this.drawGate(e, cx, gy, k, lit, lvl);
-        break;
-      }
-      case Kind.Duck:
-        this.drawBar(spr, cx, gy, k, lvl);
-        break;
-      default: {
-        let bottom = gy + 1;
-        if (e.alt) {
-          // Sheep: idle bob, quick hop when bolting.
-          const speed = e.flee !== 0 ? 10 : 2.2;
-          if (Math.sin(this.fxTime * speed + e.phase) > 0) spr = e.alt;
-          if (e.flee !== 0) bottom -= Math.abs(Math.sin(this.fxTime * 18 + e.phase)) > 0.5 ? 0.06 * k : 0;
-          const runLeft = e.flee < 0;
-          const faceSpr = e.flee !== 0 ? (runLeft ? this.r.sheep_l : this.r.sheep_r) : null;
-          if (faceSpr)
-            spr =
-              Math.sin(this.fxTime * speed) > 0
-                ? faceSpr
-                : runLeft
-                  ? this.r.sheep_l_b
-                  : this.r.sheep_r_b;
+        g.globalAlpha = fade;
+        this.drawSpr(spr, cx - (spr.w >> 1), y, false);
+        const bx = cx - (BOARD_W >> 1);
+        const by = y + BOARD_TOP;
+        const board = this.boards[lit ? 1 : e.resolved ? 2 : 0];
+        const bh = Math.min(board.height, this.clip - by);
+        if (bh > 0) {
+          // Ropes from the beam.
+          g.fillStyle = C.pebbleGrey;
+          g.fillRect(bx + 7, by - 3, 1, 3);
+          g.fillRect(bx + BOARD_W - 8, by - 3, 1, 3);
+          g.drawImage(board, 0, 0, board.width, bh, bx, by, board.width, bh);
         }
-        if (e.kind === Kind.Prop && e.shadow > 0 && lvl < 3 && spr.h * scale > 6)
-          this.drawShadow(cx, gy, e.shadow * k * 0.9);
-        this.drawSpr(spr, cx, bottom, scale, e.flip, lvl);
+        g.globalAlpha = 1;
+        if (lit && e.t < 1.2) {
+          // Golden sparkle around the right gate.
+          const k = Math.floor(e.t * 10);
+          const sp = this.r.sparkle;
+          if (k % 2 === 0) this.drawSpr(sp, bx - 5, by - 7, false);
+          if (k % 3 === 0) this.drawSpr(sp, bx + BOARD_W - 6, by + 8, false);
+          if (k % 4 === 1) this.drawSpr(sp, bx + (BOARD_W >> 1) - 5, by - 12, false);
+        }
+        return;
       }
+      default:
+        break;
     }
-    g.globalAlpha = 1;
-  }
-
-  /** Wooden post as crisp rects: outline, body and a lit edge. */
-  private post(x: number, top: number, bottom: number, w: number, lvl: number) {
-    const g = this.g;
-    const h = bottom - top;
-    if (h <= 0) return;
-    if (w <= 2) {
-      g.fillStyle = this.fc.woodDark[lvl];
-      g.fillRect(x, top, w, h);
-      return;
-    }
-    g.fillStyle = this.fc.outline[lvl];
-    g.fillRect(x, top, w, h);
-    g.fillStyle = this.fc.wood[lvl];
-    g.fillRect(x + 1, top + 1, w - 2, h - 1);
-    g.fillStyle = this.fc.woodLight[lvl];
-    g.fillRect(x + 1, top + 1, 1, h - 1);
-    if (w > 4) {
-      g.fillStyle = this.fc.woodDark[lvl];
-      g.fillRect(x + w - 2, top + 1, 1, h - 1);
-    }
-  }
-
-  /** A bar (low beam or leafy branch) on two posts, at head height. */
-  private drawBar(spr: Rect, cx: number, gy: number, k: number, lvl: number) {
-    const branch = spr === this.r.branch;
-    const sliceH = branch ? 13 : 9;
-    const widthU = branch ? 1.22 : 1.12;
-    const scale = (widthU * k) / spr.w;
-    const q = qscale(scale);
-    const barTop = Math.round(gy - (BAR_Y_U + 0.05) * k - sliceH * q);
-    const pw = Math.max(1, Math.round(0.12 * k));
-    const half = Math.round(0.46 * k);
-    const x = Math.round(cx);
-    const base = Math.round(gy) + 1;
-    this.post(x - half - (pw >> 1), barTop + 2, base, pw, lvl);
-    this.post(x + half - (pw >> 1), barTop + 2, base, pw, lvl);
-    this.drawSpr(spr, cx, barTop + sliceH * q, scale, false, lvl, 0, sliceH);
-  }
-
-  /** Answer gate: a wooden arch with a cream sign board hanging from the beam. */
-  private drawGate(e: Ent, cx: number, gy: number, k: number, lit: boolean, lvl: number) {
-    const g = this.g;
-    const fc = this.fc;
-    const x = Math.round(cx);
-    const base = Math.round(gy) + 1;
-    const top = Math.round(gy - GATE_H * k);
-    const pw = Math.max(1, Math.round(0.11 * k));
-    const half = Math.round(GATE_POST * k);
-    const xl = x - half - (pw >> 1);
-    const xr = x + half - (pw >> 1);
-    this.post(xl, top, base, pw, lvl);
-    this.post(xr, top, base, pw, lvl);
-    // Cross beam with a little overhang.
-    const bh = Math.max(1, Math.round(0.14 * k));
-    const ov = Math.max(1, Math.round(0.06 * k));
-    const bx0 = xl - ov;
-    const bw0 = xr + pw + ov - bx0;
-    g.fillStyle = fc.outline[lvl];
-    g.fillRect(bx0, top - 1, bw0, bh + 1);
-    if (bh > 2) {
-      g.fillStyle = fc.wood[lvl];
-      g.fillRect(bx0 + 1, top, bw0 - 2, bh - 1);
-      g.fillStyle = fc.woodLight[lvl];
-      g.fillRect(bx0 + 1, top, bw0 - 2, 1);
-    }
-    // Vines with leaves and a few blossoms climbing the posts and the beam.
-    const lp = Math.max(1, Math.round(0.07 * k));
-    for (let i = 0; i < 4; i++) {
-      const yy = Math.round(gy - (0.35 + i * 0.5) * k);
-      const side = i & 1 ? xr : xl;
-      g.fillStyle = fc.leafDark[lvl];
-      g.fillRect(side - lp + (i & 1 ? pw : 0), yy, lp * 2, lp);
-      g.fillStyle = fc.leaf[lvl];
-      g.fillRect(side + (i & 1 ? 0 : pw - lp), yy - lp, lp * 2, lp);
-    }
-    for (let i = 0; i < 5; i++) {
-      const xx = Math.round(bx0 + ((i + 0.5) / 5) * bw0);
-      g.fillStyle = i % 2 ? fc.leaf[lvl] : fc.leafDark[lvl];
-      g.fillRect(xx - lp, top - lp, lp * 2, lp);
-      if (i === 1 || i === 3) {
-        g.fillStyle = fc.bloom[lvl];
-        g.fillRect(xx, top - lp - Math.max(1, lp >> 1), lp, lp);
+    if (e.sheep) {
+      if (e.flee !== 0) {
+        // Bolting: face the run direction and hop.
+        spr = e.flee < 0 ? this.r.sheep_l : this.r.sheep_r;
+        y = base - spr.h + 1 - (Math.abs(Math.sin(this.fxTime * 18 + e.phase)) > 0.5 ? 3 : 0);
+        this.drawSpr(spr, cx - (spr.w >> 1), y, false);
+        return;
       }
+      // Idle bob (grazing sheep nod).
+      if (Math.sin(this.fxTime * 2.2 + e.phase) > 0) y += 1;
     }
-    // Ropes and board.
-    const bw = Math.max(4, Math.round(BOARD_W_U * k));
-    const bhh = Math.max(3, Math.round(BOARD_H_U * k));
-    const bx = x - (bw >> 1);
-    const by = Math.round(gy - BOARD_Y_U * k) - bhh;
-    g.fillStyle = fc.rope[lvl];
-    const r1 = bx + Math.round(bw * 0.18);
-    const r2 = bx + bw - 1 - Math.round(bw * 0.18);
-    g.fillRect(r1, top + bh, 1, by - top - bh);
-    g.fillRect(r2, top + bh, 1, by - top - bh);
-    const rim = lit ? fc.green[lvl] : e.resolved ? fc.redDark[lvl] : fc.outline[lvl];
-    const fill = lit ? fc.greenFill[lvl] : e.resolved ? fc.redFill[lvl] : fc.cream[lvl];
-    const t = Math.max(1, Math.round(k / 45)); // rim thickness
-    g.fillStyle = "rgba(46, 26, 18, 0.3)";
-    g.fillRect(bx + t + 1, by + bhh, bw - t - 1, t);
-    g.fillStyle = rim;
-    g.fillRect(bx + 1, by, bw - 2, bhh);
-    g.fillRect(bx, by + 1, bw, bhh - 2);
-    g.fillStyle = fill;
-    g.fillRect(bx + t, by + t, bw - t * 2, bhh - t * 2);
-    if (bhh > 8) {
-      g.fillStyle = lit ? fc.greenLight[lvl] : e.resolved ? fill : fc.creamLight[lvl];
-      g.fillRect(bx + t + 1, by + t, bw - t * 2 - 2, t);
-      if (!e.resolved) {
-        g.fillStyle = fc.creamShade[lvl];
-        g.fillRect(bx + t, by + bhh - t * 2 - 1, bw - t * 2, t + 1);
-      }
-    }
-    // Sign text area (drawn crisp after the upscale).
-    const lw = Math.round(LABEL_W_U * k);
-    const lh = Math.round(LABEL_H_U * k);
-    e.bx = x - lw / 2;
-    e.by = by + (bhh - lh) / 2 - (bhh > 8 ? t * 0.5 : 0);
-    e.bw = lw;
-    e.bh = lh;
-    if (lit && e.t < 1.2) {
-      // Golden sparkle around the right gate.
-      const kk = Math.floor(e.t * 10);
-      const sp = this.r.sparkle;
-      const s = (k * 0.9) / UNIT_PX;
-      if (kk % 2 === 0) this.drawSpr(sp, bx, by + 2, s, false, 0);
-      if (kk % 3 === 0) this.drawSpr(sp, bx + bw, by + bhh, s, false, 0);
-    }
+    this.drawSpr(spr, cx - (spr.w >> 1), y, e.flip);
   }
 
   private drawDavid(x: number, lift: number) {
+    this.clip = 1e9;
     if (
       this.invuln > 0 &&
       this.hitAnim <= 0 &&
@@ -2340,22 +2391,22 @@ export class RunnerEngine {
     )
       return;
     let f: number;
-    if (this.hitAnim > 0 || this.dying > 0) f = 6;
-    else if (this.py > 0.001) f = 4;
-    else if (this.slide > 0 || this.landSquash > 0.06) f = 5;
+    if (this.hitAnim > 0 || this.dying > 0) f = DF.hit;
+    else if (this.py > 0.001) f = this.pvy > JUMP_V * 0.25 ? DF.jumpUp : DF.jumpFall;
+    else if (this.slide > 0) f = DF.duck + (Math.floor(this.fxTime * 8) & 1);
+    else if (this.landSquash > 0.04) f = DF.land;
     else f = this.runFrame();
     if (!this.started) f = this.runFrame();
-    const y = this.FY - (DAVID_FOOT + 2) * DS + 1 - lift;
     this.g.drawImage(
-      this.david,
+      this.davidC,
       f * DAVID_FW,
       0,
       DAVID_FW,
       DAVID_FH,
-      x - (DAVID_FW * DS) / 2,
-      y,
-      DAVID_FW * DS,
-      DAVID_FH * DS,
+      x - (DAVID_FW >> 1),
+      this.FY - DAVID_FOOT - lift,
+      DAVID_FW,
+      DAVID_FH,
     );
   }
 }

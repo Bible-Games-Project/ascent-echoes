@@ -100,14 +100,23 @@ bgp-admin at `templates/agent-docs/`, so ask before adding it.
 - Default runner: `src/components/runner/` (`RunnerGame.tsx` + `engine.ts`);
   the Egypt map lives in `runner/egypt/` and loads with `?map=egypt`
   (`RunnerBoundary.tsx` picks it). Keep both working.
-- `engine.ts` uses the same pinhole projection as `egypt/engine.ts`
-  (row = hy + G/(z+CAM_D), px per unit = FX/(z+CAM_D)) but draws pixel art
-  into a low-res buffer (~430 rows, integer upscale, smoothing off):
-  mode-7 ground from `pastureGround.ts` (palette-indexed textures with mips,
-  fog palettes, depth stripes), sky/clouds/hills from `pastureBackdrop.ts`,
-  David from `davidSprite.ts` (procedural back view, drawn 2x), props from
-  `pastureAtlas.ts`. Gates and duck bars are drawn procedurally; gate texts
-  are drawn after the upscale at device resolution so they stay crisp.
+- `engine.ts` is a top-down 3/4 vertical scroller (no depth scaling: every
+  sprite uses the same pixel scale) drawn into a low-res buffer (~195x422 on a
+  phone, integer upscale, smoothing off). Ground rows start at `HZ`
+  (`HORIZON` = 25% of the height); above it `pastureBackdrop.ts` bakes the
+  sky, clouds, far hills with a tinted Bethlehem (the atlas `town`), mid hills
+  and a treeline, each scrolling with its own parallax. Things beyond the
+  meadow crest are drawn sunk (`sinkOf`) and cropped at `HZ` (`clip`), so
+  they rise over the crest instead of scaling. The camera follows the lane a
+  little (`camX`); ground chunks are `GW` wide to cover it.
+- David comes from `davidSprite.ts`: a procedural back view painted into
+  48x80 frames at 1x (8-frame run, jump up/fall, land, 2 duck, hit).
+- Props are in `src/assets/runner/pasture/atlas.png` with rects in
+  `pastureAtlas.ts`. They were made with the OpenAI Images API, then
+  pixelized with `sharp` (nearest downscale, palette quantize, hard alpha)
+  and shelf-packed by throwaway scripts outside the repo; keep that look
+  (no blur, 1 px dark outline). Gates use `gatearch`, duck bars `beam`/`arch`;
+  gate texts are drawn after the upscale at device resolution.
 - `MistakeBanner` has `variant="pixel"` (cream pixel box) for this runner;
   the classic `Game.tsx` uses the default look.
 - Screenshots: headless `/usr/bin/chromium` driven over CDP from a bun
@@ -116,7 +125,8 @@ bgp-admin at `templates/agent-docs/`, so ask before adding it.
   `window.__runner` (set `lives=99`, `nextQAt=time` to force a question,
   `fps` for the frame rate). To read pixels of bundled art from a script,
   navigate to a vite asset URL first (a file:// page taints canvases).
-- `sharp` is not installed; image work has to be procedural or via APIs.
+- `sharp` is not in the repo; install it in a scratch dir under /tmp for
+  image work (Python is not installed).
 - `bun run build` with `NODE_OPTIONS=--max-old-space-size=700` runs out of
   memory in the SSR step (also on older commits); 1536 MB works. Delete the
   `core` file it dumps in the repo root.
