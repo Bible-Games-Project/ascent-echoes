@@ -392,7 +392,7 @@ export function RunnerGame({ lang, onExit }: { lang: Language; onExit: () => voi
               className="pointer-events-none absolute inset-x-0 top-0 z-20"
               style={{ height: "48%" }}
             >
-              <MistakeBanner mistake={mistake} lang={lang} t={t} onDone={() => setMistake(null)} />
+              <MistakeBanner mistake={mistake} lang={lang} t={t} onDone={() => setMistake(null)} variant="pixel" font={PIXEL_FONT_STACK} />
             </div>
 
             <SlingButton

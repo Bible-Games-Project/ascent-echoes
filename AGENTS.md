@@ -94,3 +94,29 @@ bgp-admin at `templates/agent-docs/`, so ask before adding it.
   run `bun install`, then `git checkout bun.lock`.
 - Usage limits: run review/writing agents one at a time. Running several in
   parallel burned the whole limit in minutes and lost their half-done work.
+
+## Runner prototype (David pastoral map)
+
+- Default runner: `src/components/runner/` (`RunnerGame.tsx` + `engine.ts`);
+  the Egypt map lives in `runner/egypt/` and loads with `?map=egypt`
+  (`RunnerBoundary.tsx` picks it). Keep both working.
+- `engine.ts` uses the same pinhole projection as `egypt/engine.ts`
+  (row = hy + G/(z+CAM_D), px per unit = FX/(z+CAM_D)) but draws pixel art
+  into a low-res buffer (~430 rows, integer upscale, smoothing off):
+  mode-7 ground from `pastureGround.ts` (palette-indexed textures with mips,
+  fog palettes, depth stripes), sky/clouds/hills from `pastureBackdrop.ts`,
+  David from `davidSprite.ts` (procedural back view, drawn 2x), props from
+  `pastureAtlas.ts`. Gates and duck bars are drawn procedurally; gate texts
+  are drawn after the upscale at device resolution so they stay crisp.
+- `MistakeBanner` has `variant="pixel"` (cream pixel box) for this runner;
+  the classic `Game.tsx` uses the default look.
+- Screenshots: headless `/usr/bin/chromium` driven over CDP from a bun
+  script (390x844, DPR 2) against `bunx vite dev`; set localStorage
+  `btr_lang_set=1` first to skip the language picker. In dev, the engine is
+  `window.__runner` (set `lives=99`, `nextQAt=time` to force a question,
+  `fps` for the frame rate). To read pixels of bundled art from a script,
+  navigate to a vite asset URL first (a file:// page taints canvases).
+- `sharp` is not installed; image work has to be procedural or via APIs.
+- `bun run build` with `NODE_OPTIONS=--max-old-space-size=700` runs out of
+  memory in the SSR step (also on older commits); 1536 MB works. Delete the
+  `core` file it dumps in the repo root.

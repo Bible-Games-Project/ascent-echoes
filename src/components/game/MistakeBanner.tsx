@@ -22,11 +22,17 @@ export function MistakeBanner({
   lang,
   t,
   onDone,
+  variant,
+  font,
 }: {
   mistake: Mistake | null;
   lang: Language;
   t: (key: UIKey) => string;
   onDone: () => void;
+  /** "pixel": cream pixel-art dialog for the pastoral David runner. */
+  variant?: "pixel";
+  /** Font stack of the pixel variant (the runner's pixel font). */
+  font?: string;
 }) {
   useEffect(() => {
     if (!mistake) return;
@@ -37,6 +43,7 @@ export function MistakeBanner({
 
   if (!mistake) return null;
   const ref = formatBibleRef(mistake.id, lang);
+  if (variant === "pixel") return <PixelBanner mistake={mistake} lang={lang} t={t} bibleRef={ref} font={font ?? PX_FONT} />;
   return (
     <div
       key={mistake.key}
@@ -56,6 +63,64 @@ export function MistakeBanner({
           {mistake.correctAnswer}
         </div>
         {ref && <div className="mt-0.5 text-[10px] tracking-wider text-amber-200/75">{ref}</div>}
+      </div>
+    </div>
+  );
+}
+
+const PX_INK = "#3a1f08";
+const PX_OUTLINE = "#4b271e";
+const PX_FONT = '"Pixelify Sans", system-ui, sans-serif';
+
+/** Pixel box: flat cream fill, hard notched border and a hard drop shadow. */
+const pixelBox: React.CSSProperties = {
+  background: "#f8f3e7",
+  boxShadow: [
+    `0 -3px 0 0 ${PX_OUTLINE}`,
+    `0 3px 0 0 ${PX_OUTLINE}`,
+    `-3px 0 0 0 ${PX_OUTLINE}`,
+    `3px 0 0 0 ${PX_OUTLINE}`,
+    "inset 0 -3px 0 0 rgba(120, 70, 30, .16)",
+    "0 6px 0 0 rgba(46, 26, 18, .32)",
+  ].join(", "),
+};
+
+function PixelBanner({
+  mistake,
+  lang,
+  t,
+  bibleRef,
+  font,
+}: {
+  mistake: Mistake;
+  lang: Language;
+  t: (key: UIKey) => string;
+  bibleRef: string | null | undefined;
+  font: string;
+}) {
+  return (
+    <div
+      key={mistake.key}
+      role="status"
+      aria-live="polite"
+      className="pointer-events-none absolute inset-x-0 bottom-5 z-20 flex justify-center px-5 animate-fade-in"
+    >
+      <div
+        dir={isRtl(lang) ? "rtl" : "ltr"}
+        className="max-w-[min(90%,480px)] px-4 py-2 text-center"
+        style={{ ...pixelBox, color: PX_INK, fontFamily: font, WebkitFontSmoothing: "none" }}
+      >
+        <div className="text-[13px] font-bold tracking-[0.04em]" style={{ color: "#b12c20" }}>
+          {t("correctAnswer")}
+        </div>
+        <div className="mt-0.5 font-bold leading-tight" style={{ fontSize: "clamp(16px, 4vw, 21px)" }}>
+          {mistake.correctAnswer}
+        </div>
+        {bibleRef && (
+          <div className="mt-0.5 text-[12px]" style={{ color: "#8b4e34" }}>
+            {bibleRef}
+          </div>
+        )}
       </div>
     </div>
   );
