@@ -201,34 +201,6 @@ export function stoneWallGeo(seed: number): BufferGeometry {
   return b.build();
 }
 
-/**
- * A wooden arch over one lane with a blank sign board (the answer text is a
- * separate textured plane on the board's front, at y = SIGN_Y).
- */
-export const GATE_W = 1.5;
-export const SIGN_Y = 2.25;
-export const SIGN_W = 1.42;
-export const SIGN_H = 0.78;
-export function gateGeo(): BufferGeometry {
-  const b = new GeoBuilder();
-  const hw = GATE_W / 2;
-  for (const s of [-1, 1]) {
-    b.add(cyl(0.085, 0.1, 2.95, 6), P.wood, { p: [s * hw, 1.47, 0], jitter: 0.05 });
-    b.add(cyl(0.16, 0.18, 0.2, 6), P.stone, { p: [s * hw, 0.1, 0] });
-    // Flower garland at the foot of each post.
-    b.add(ico(0.16, 0), P.leaf, { p: [s * hw, 0.25, -0.12] });
-    b.add(ico(0.07, 0), P.flowerA, { p: [s * hw + 0.08, 0.36, -0.2] });
-  }
-  b.add(box(GATE_W + 0.5, 0.16, 0.18), P.woodDark, { p: [0, 2.95, 0], jitter: 0.04 });
-  b.add(box(GATE_W + 0.3, 0.1, 0.14), P.wood, { p: [0, 2.78, 0] });
-  // Board behind the sign plane.
-  b.add(box(SIGN_W + 0.12, SIGN_H + 0.12, 0.08), P.woodDark, { p: [0, SIGN_Y, 0.02] });
-  // Ropes.
-  b.add(cyl(0.015, 0.015, 0.2, 3), P.rope, { p: [-SIGN_W * 0.35, SIGN_Y + SIGN_H / 2 + 0.12, 0] });
-  b.add(cyl(0.015, 0.015, 0.2, 3), P.rope, { p: [SIGN_W * 0.35, SIGN_Y + SIGN_H / 2 + 0.12, 0] });
-  return b.build();
-}
-
 /** Duck obstacle: a beam on two posts with a striped cloth hanging from it. */
 export function beamGeo(): BufferGeometry {
   const b = new GeoBuilder();

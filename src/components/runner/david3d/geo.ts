@@ -2,7 +2,16 @@
 // are baked into one flat-shaded, vertex-coloured BufferGeometry, so every
 // prop is a single draw call that can share one material (and be instanced).
 
-import { BufferAttribute, BufferGeometry, Color, Euler, Matrix4, Quaternion, Vector3 } from "three";
+import {
+  BufferAttribute,
+  BufferGeometry,
+  Color,
+  Euler,
+  Matrix4,
+  Quaternion,
+  Vector3,
+  type EulerOrder,
+} from "three";
 
 const _m = new Matrix4();
 const _q = new Quaternion();
@@ -28,6 +37,8 @@ export interface PartOpts {
   p?: [number, number, number];
   /** Rotation (radians, XYZ). */
   r?: [number, number, number];
+  /** Euler order of `r` (default XYZ). */
+  order?: EulerOrder;
   /** Scale (a number scales uniformly). */
   s?: number | [number, number, number];
   /** Random brightness jitter per face (0..1), for a hand-made feel. */
@@ -39,16 +50,22 @@ export interface PartOpts {
 
 /**
  * Collects coloured parts and merges them into one non-indexed geometry with
- * face normals (flat shading) and a linear-space `color` attribute.
+ * face normals (flat shading) and a linear-space `color` attribute. With
+ * `smooth`, each part keeps its own (smooth) normals instead, and faces are
+ * not jittered unless asked to: used for the toon-shaded David.
  */
 export class GeoBuilder {
   private pos: number[] = [];
   private col: number[] = [];
+  private nrm: number[] = [];
+
+  constructor(private smooth = false) {}
 
   add(geo: BufferGeometry, color: string | number, o: PartOpts = {}): this {
+    if (this.smooth && !geo.getAttribute("normal")) geo.computeVertexNormals();
     const g = geo.index ? geo.toNonIndexed() : geo.clone();
     const s = o.s ?? 1;
-    _e.set(o.r?.[0] ?? 0, o.r?.[1] ?? 0, o.r?.[2] ?? 0);
+    _e.set(o.r?.[0] ?? 0, o.r?.[1] ?? 0, o.r?.[2] ?? 0, o.order ?? "XYZ");
     _q.setFromEuler(_e);
     _p.set(o.p?.[0] ?? 0, o.p?.[1] ?? 0, o.p?.[2] ?? 0);
     if (typeof s === "number") _s.set(s, s, s);
@@ -73,12 +90,14 @@ export class GeoBuilder {
     }
     g.applyMatrix4(_m);
     _c.set(color);
-    const jit = o.jitter ?? 0.06;
+    const jit = o.jitter ?? (this.smooth ? 0 : 0.06);
+    const na = this.smooth ? g.getAttribute("normal") : null;
     for (let i = 0; i < pa.count; i += 3) {
       const f = 1 + (rand() - 0.5) * 2 * jit;
       for (let k = 0; k < 3; k++) {
         this.pos.push(pa.getX(i + k), pa.getY(i + k), pa.getZ(i + k));
         this.col.push(_c.r * f, _c.g * f, _c.b * f);
+        if (na) this.nrm.push(na.getX(i + k), na.getY(i + k), na.getZ(i + k));
       }
     }
     g.dispose();
@@ -115,7 +134,8 @@ export class GeoBuilder {
     const g = new BufferGeometry();
     g.setAttribute("position", new BufferAttribute(new Float32Array(this.pos), 3));
     g.setAttribute("color", new BufferAttribute(new Float32Array(this.col), 3));
-    g.computeVertexNormals();
+    if (this.smooth) g.setAttribute("normal", new BufferAttribute(new Float32Array(this.nrm), 3));
+    else g.computeVertexNormals();
     g.computeBoundingSphere();
     g.computeBoundingBox();
     return g;

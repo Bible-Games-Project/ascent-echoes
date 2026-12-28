@@ -70,8 +70,9 @@ export const P = {
   // David
   skin: "#e9b68c",
   skinShade: "#d89a70",
-  tunic: "#f4e8cc",
-  tunicShade: "#e6d3ad",
+  tunic: "#eedfbd",
+  tunicShade: "#dcc69a",
+  trim: "#3f73b5",
   belt: "#7a4526",
   hair: "#74411f",
   hairLight: "#9a5f34",

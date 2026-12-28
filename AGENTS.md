@@ -106,7 +106,15 @@ bgp-admin at `templates/agent-docs/`, so ask before adding it.
 - 3D map: `david3d/engine.ts` ports the 2D rules 1:1 (same constants; track
   space is `world.track.position.z = dist`, entities at `z = -pos`, David
   at the origin facing -z). `world.ts` streams pooled InstancedMesh scenery
-  and ground chunks; `david.ts` is a procedural low-poly David; `models.ts`
+  and ground chunks; `david.ts` is a procedural chibi David (smooth
+  `GeoBuilder(true)` parts, MeshToonMaterial with a 3-step ramp and rim
+  light, inverted-hull ink outline, spring-driven hair/skirt/bag/sling; the
+  pose is all in `update(DavidPose)`, no allocations). On the title he idles,
+  faces the front-right camera and waves. `doors.ts` has the answer doors
+  (hinged leaves that swing open with gold glow on the right answer, swap to
+  splintered stubs on a smash) and the pooled `Debris` InstancedMesh; the
+  smash adds a short hit-stop + slow-mo (visual only, rules untouched) and
+  the right door opens a beat later to show the answer. `models.ts`
   has the procedural props; Kenney CC0 props are baked into
   `src/assets/runner/david3d/props.glb` (see CREDITS.md there). three.js
   must stay in the lazy runner chunk. Headless Chromium uses SwiftShader
@@ -114,7 +122,9 @@ bgp-admin at `templates/agent-docs/`, so ask before adding it.
   for real fps (the engine's `fps` is smoothed). Engine `dt` is clamped, so
   headless game time runs slow: poll state (`qState`, `gatePos - dist`,
   `over`) instead of fixed waits. `openGame` from play.mjs needs the
-  HTTP(S)_PROXY env vars unset to reach 127.0.0.1.
+  HTTP(S)_PROXY env vars unset to reach 127.0.0.1. In dev, `window.__runner` exposes
+  the engine: `stopLoop()` freezes a frame for a screenshot, `loop()`
+  resumes; force a question with `nextQAt = time`, then set `lane`.
 - `engine.ts` (2D) is a top-down 3/4 vertical scroller (no depth scaling: every
   sprite uses the same pixel scale) drawn into a low-res buffer (~195x422 on a
   phone, integer upscale, smoothing off). Ground rows start at `HZ`

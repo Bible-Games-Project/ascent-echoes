@@ -15,6 +15,7 @@
 
 import {
   ACESFilmicToneMapping,
+  type Object3D,
   Color,
   DirectionalLight,
   Fog,
@@ -27,7 +28,6 @@ import {
   MeshLambertMaterial,
   PCFShadowMap,
   PerspectiveCamera,
-  PlaneGeometry,
   Quaternion,
   Scene,
   SRGBColorSpace,
@@ -47,19 +47,9 @@ import { RunnerQuestionFeed } from "../runnerQuestions";
 import { PIXEL_FONT_STACK } from "../runnerAssets";
 import type { PropGeos } from "./assets";
 import { David, type DavidPose } from "./david";
+import { Debris, Door, DoorKit, DOOR_H, SIGN_H, SIGN_W } from "./doors";
 import { Particles } from "./fx";
-import {
-  beamGeo,
-  boughGeo,
-  gateGeo,
-  haystackGeo,
-  LANE,
-  mannaGeo,
-  sheepGeo,
-  SIGN_H,
-  SIGN_W,
-  SIGN_Y,
-} from "./models";
+import { beamGeo, boughGeo, haystackGeo, LANE, mannaGeo, sheepGeo } from "./models";
 import { P } from "./palette";
 import { BEHIND, BEHIND_TITLE, World } from "./world";
 
@@ -83,6 +73,20 @@ const Q_FIRST = 6;
 const Q_MIN_AFTER_RESOLVE = 3.5;
 const PTS_MANNA = 10;
 const PTS_CORRECT = 250;
+
+// ----- Feel (visual only; the rules above are untouched) -----
+/** The right door starts to swing this many seconds before David reaches it. */
+const DOOR_LEAD = 0.2;
+/** After a mistake the right door swings open a beat later (game seconds, inside the slow-mo) to show the answer. */
+const DOOR_REVEAL = 0.05;
+/** Freeze on the door crash (real seconds). */
+const HIT_STOP = 0.09;
+const LAND_T = 0.18;
+const TAKEOFF_T = 0.14;
+const CHEER_T = 0.8;
+/** Sling throw animation; the stone shows from SLING_RELEASE (a fraction). */
+const SLING_ANIM = 0.5;
+const SLING_RELEASE = 0.26;
 
 /** The pixel runner's look-ahead (gate timing, sling range). */
 const Z_AHEAD = 56;
@@ -131,7 +135,7 @@ interface Ent {
   flee: number;
   fx: number;
   vis: Vis;
-  obj: Mesh | null;
+  obj: Object3D | null;
   rot: number;
 }
 
@@ -233,12 +237,16 @@ export class David3DEngine {
   private invuln = 0;
   private hitAnim = 0;
   private slingAnim = 0;
+  private takeoffAnim = 0;
+  private cheerAnim = 0;
+  private runBlend = 0;
   private lastStep = 0;
   private lean = 0;
   private groundY = 0;
 
   // Effects
   private slowT = 0;
+  private hitStop = 0;
   private shake = 0;
   private redFlash = 0;
   private goldFlash = 0;
@@ -273,9 +281,12 @@ export class David3DEngine {
   // Pools
   private ents: Ent[] = [];
   private obsGeo: BufferGeometry[] = [];
-  private obsFree: Mesh[][] = [];
-  private gates: Mesh[] = [];
-  private signs: Mesh[] = [];
+  private obsFree: Object3D[][] = [];
+  private doorKit: DoorKit;
+  private doors: Door[] = [];
+  private debris: Debris;
+  private revealAt = 0;
+  private revealSlot = -1;
   private signCanvas: HTMLCanvasElement[] = [];
   private signTex: CanvasTexture[] = [];
   private signState = [-1, -1, -1];
@@ -312,8 +323,12 @@ export class David3DEngine {
     hit: 0,
     sling: 0,
     land: 0,
+    takeoff: 0,
+    cheer: 0,
     lean: 0,
+    stone: true,
     time: 0,
+    dt: 0,
   };
 
   private ptrId = -1;
@@ -374,7 +389,7 @@ export class David3DEngine {
     this.world = new World(props, this.propMat, skySun);
     scene.add(this.world.backdrop, this.world.track);
 
-    this.david = new David(this.propMat);
+    this.david = new David();
     scene.add(this.david.root);
 
     // Obstacles.
@@ -400,7 +415,7 @@ export class David3DEngine {
       const g = looks[v];
       this.obsGeo.push(g);
       this.geos.push(g);
-      const free: Mesh[] = [];
+      const free: Object3D[] = [];
       for (let i = 0; i < OBS_POOL; i++) {
         const m = new Mesh(g, this.propMat);
         m.castShadow = true;
@@ -412,17 +427,9 @@ export class David3DEngine {
       this.obsFree.push(free);
     }
 
-    // Gates with sign boards.
-    const gg = gateGeo();
-    const sg = new PlaneGeometry(SIGN_W, SIGN_H);
-    this.geos.push(gg, sg);
+    // Answer doors with sign boards, and the debris of smashed ones.
+    this.doorKit = new DoorKit();
     for (let i = 0; i < 3; i++) {
-      const gm = new Mesh(gg, this.propMat);
-      gm.castShadow = true;
-      gm.receiveShadow = true;
-      gm.visible = false;
-      this.world.track.add(gm);
-      this.gates.push(gm);
       const c = document.createElement("canvas");
       c.width = 512;
       c.height = Math.round((512 * SIGN_H) / SIGN_W);
@@ -432,13 +439,13 @@ export class David3DEngine {
       this.signCanvas.push(c);
       this.signTex.push(tex);
       this.textures.push(tex);
-      const mat = new MeshBasicMaterial({ map: tex, toneMapped: false });
-      this.mats.push(mat);
-      const sm = new Mesh(sg, mat);
-      sm.position.set(0, SIGN_Y, 0.07);
-      gm.add(sm);
-      this.signs.push(sm);
+      const door = new Door(this.doorKit, tex);
+      door.root.visible = false;
+      this.world.track.add(door.root);
+      this.doors.push(door);
     }
+    this.debris = new Debris();
+    this.world.track.add(this.debris.mesh);
 
     // Manna: one instanced mesh on the track, plus the flyers to the HUD.
     const mg = mannaGeo();
@@ -581,6 +588,9 @@ export class David3DEngine {
     this.flash.remove();
     this.world.dispose();
     this.david.dispose();
+    for (const d of this.doors) d.dispose();
+    this.doorKit.dispose();
+    this.debris.dispose();
     this.dust.dispose();
     this.sparks.dispose();
     this.mannaMesh.dispose();
@@ -606,13 +616,19 @@ export class David3DEngine {
 
   moveLeft() {
     if (!this.canAct) return;
-    if (this.lane > 0) this.lane -= 1;
+    if (this.lane > 0) {
+      this.lane -= 1;
+      this.laneDust(1);
+    }
     this.emitHud(false);
   }
 
   moveRight() {
     if (!this.canAct) return;
-    if (this.lane < 2) this.lane += 1;
+    if (this.lane < 2) {
+      this.lane += 1;
+      this.laneDust(-1);
+    }
     this.emitHud(false);
   }
 
@@ -655,7 +671,7 @@ export class David3DEngine {
     this.stoneX = laneX;
     this.stoneTarget = target;
     this.slingCd = SLING_COOLDOWN;
-    this.slingAnim = 0.42;
+    this.slingAnim = SLING_ANIM;
     sfx.playMove();
     this.emitHud(true);
   }
@@ -704,6 +720,11 @@ export class David3DEngine {
     this.invuln = 0;
     this.hitAnim = 0;
     this.slingAnim = 0;
+    this.takeoffAnim = 0;
+    this.cheerAnim = 0;
+    this.hitStop = 0;
+    this.revealAt = 0;
+    this.revealSlot = -1;
     this.shake = 0;
     this.redFlash = 0;
     this.goldFlash = 0;
@@ -723,6 +744,8 @@ export class David3DEngine {
     for (const f of this.flyers) f.active = false;
     this.dust.clear();
     this.sparks.clear();
+    this.debris.clear();
+    for (const d of this.doors) d.root.visible = false;
     this.world.reset(-BEHIND_TITLE - 8);
     this.world.update(0, 0, BEHIND_TITLE);
     this.spawnCursor = 22;
@@ -750,7 +773,10 @@ export class David3DEngine {
     if (dt > 0.05) dt = 0.05;
     else if (dt < 0) dt = 0;
     let ts = 1;
-    if (this.slowT > 0) {
+    if (this.hitStop > 0) {
+      this.hitStop -= dt;
+      ts = 0.03;
+    } else if (this.slowT > 0) {
       this.slowT = Math.max(0, this.slowT - dt);
       const s = this.slowT / 0.5;
       ts = 1 - 0.68 * s * s;
@@ -852,14 +878,13 @@ export class David3DEngine {
     this.py = 0.0011;
     this.slide = 0;
     this.jumpBuffer = 0;
+    this.takeoffAnim = TAKEOFF_T;
     sfx.playMove();
-    this.spawnDust(5, 1);
+    this.spawnDust(6, 1);
   }
 
-  /** Title screen: the meadow scrolls and David runs; nothing to hit. */
+  /** Title screen: David stands in the meadow, breathing and waving. */
   private attract(dt: number) {
-    this.dist += 7 * dt;
-    this.phase += dt * 15;
     this.world.update(this.dist, dt, BEHIND_TITLE);
     this.cullEntities(dt);
   }
@@ -893,8 +918,8 @@ export class David3DEngine {
       if (this.py <= 0) {
         this.py = 0;
         this.pvy = 0;
-        this.landSquash = 0.12;
-        this.spawnDust(8, 1.2);
+        this.landSquash = LAND_T;
+        this.dustRing(14, 2.2);
         if (this.jumpBuffer > 0) this.doJump();
       }
     }
@@ -915,6 +940,7 @@ export class David3DEngine {
     this.updateQuestions();
     this.fillTrack();
     this.updateEntities(dt);
+    this.updateDoors(dt);
     this.updateStone(dt);
 
     this.hudTimer -= dt;
@@ -985,11 +1011,11 @@ export class David3DEngine {
         const e = this.alloc(Kind.Gate, this.gatePos, i - 1, Vis.None);
         if (!e) break;
         e.slot = i;
-        const g = this.gates[i];
-        g.visible = true;
-        g.position.set((i - 1) * LANE, 0, -this.gatePos);
-        g.rotation.set(0, 0, 0);
-        e.obj = g;
+        const d = this.doors[i];
+        d.reset();
+        d.pos = this.gatePos;
+        d.root.position.set((i - 1) * LANE, 0, -this.gatePos);
+        e.obj = d.root;
       }
       this.qState = 2;
     }
@@ -1011,6 +1037,9 @@ export class David3DEngine {
       }
     }
     if (ok) {
+      // Burst through, if the door had not started to swing yet.
+      this.openDoor(chosen, false);
+      this.cheerAnim = CHEER_T;
       this.streak += 1;
       this.bestStreak = Math.max(this.bestStreak, this.streak);
       this.score += PTS_CORRECT * this.multiplier;
@@ -1023,7 +1052,11 @@ export class David3DEngine {
     } else {
       this.streak = 0;
       sfx.playWrong();
+      this.smashDoor(chosen);
+      this.revealSlot = q.safe;
+      this.revealAt = DOOR_REVEAL;
       this.loseLife(true);
+      this.shake = 24;
     }
     this.cb.onAnswer(ok, q, this.multiplier);
     this.q = null;
@@ -1044,6 +1077,7 @@ export class David3DEngine {
       this.lives = 0;
       this.dying = 0.9;
       this.qState = 0;
+      this.revealAt = 0;
       this.cb.onQuestion(null);
     }
     this.emitHud(true);
@@ -1068,7 +1102,7 @@ export class David3DEngine {
     for (let i = 0; i < ENT_POOL; i++) {
       const e = this.ents[i];
       if (e.active) continue;
-      let obj: Mesh | null = null;
+      let obj: Object3D | null = null;
       if (vis !== Vis.None) {
         obj = this.obsFree[vis].pop() ?? null;
         if (!obj) return null;
@@ -1094,6 +1128,52 @@ export class David3DEngine {
     return null;
   }
 
+  /** Opens the right door when David comes up to it in its lane. */
+  private updateDoors(dt: number) {
+    if (this.qState === 2 && this.q) {
+      const s = this.q.safe;
+      const z = this.gatePos - this.dist;
+      if (
+        this.doors[s].isClosed &&
+        z > 0 &&
+        z < this.speed * DOOR_LEAD &&
+        Math.abs(this.px - (s - 1)) < 0.3
+      )
+        this.openDoor(s, false);
+    }
+    if (this.revealAt > 0) {
+      this.revealAt -= dt;
+      if (this.revealAt <= 0 && this.revealSlot >= 0) this.openDoor(this.revealSlot, true);
+    }
+  }
+
+  /** World x and z of a door's centre. */
+  private doorX(i: number) {
+    return (i - 1) * LANE;
+  }
+
+  private openDoor(i: number, late: boolean) {
+    const d = this.doors[i];
+    if (!d.isClosed || !d.root.visible) return;
+    d.open(late ? 9 : 16, late ? 0.8 : 1);
+    const x = this.doorX(i);
+    const z = this.dist - d.pos - 0.2;
+    this.burst(x, 1.0, z, late ? 16 : 34, GOLD, late ? 2.6 : 4, true, 0.15, this.sparks);
+  }
+
+  private smashDoor(i: number) {
+    const d = this.doors[i];
+    d.smash();
+    const x = this.doorX(i);
+    this.debris.smashDoor(x, -d.pos, this.speed);
+    const z = this.dist - d.pos;
+    this.burst(x, 1.0, z - 0.1, 30, WOOD, 5.5, true, 0.15, this.dust);
+    this.burst(x, 0.25, z, 14, DUST, 2.4, true, 0.34, this.dust);
+    this.hitStop = HIT_STOP;
+    this.slowT = 0.42;
+    this.fovKick = 5;
+  }
+
   private kill(e: Ent) {
     e.active = false;
     if (e.obj) {
@@ -1101,6 +1181,7 @@ export class David3DEngine {
       if (e.vis !== Vis.None) this.obsFree[e.vis].push(e.obj);
       e.obj = null;
     }
+    if (e.kind === Kind.Gate && e.slot === this.revealSlot) this.revealAt = 0;
     if (e === this.stoneTarget) this.stoneTarget = null;
   }
 
@@ -1296,7 +1377,34 @@ export class David3DEngine {
     this.fxTime += dtReal;
     if (this.hitAnim > 0) this.hitAnim -= dt;
     if (this.slingAnim > 0) this.slingAnim = Math.max(0, this.slingAnim - dt);
+    if (this.takeoffAnim > 0) this.takeoffAnim = Math.max(0, this.takeoffAnim - dt);
+    if (this.cheerAnim > 0) this.cheerAnim = Math.max(0, this.cheerAnim - dt);
+    this.runBlend += ((this.started ? 1 : 0) - this.runBlend) * (1 - Math.exp(-dt * 7));
     this.fovKick = Math.max(0, this.fovKick - dtReal * 9);
+
+    // Doors, their light and the debris of a smashed one.
+    for (let i = 0; i < 3; i++) {
+      const d = this.doors[i];
+      if (!d.root.visible) continue;
+      d.update(dt);
+      const z = this.dist - d.pos;
+      if (d.light > 0.3 && z < 0 && Math.random() < dt * 40 * d.light)
+        this.sparks.spawn(
+          this.doorX(i) + rand(-0.5, 0.5),
+          rand(0.2, DOOR_H - 0.1),
+          z - 0.15,
+          rand(-0.3, 0.3),
+          rand(0.3, 1.2),
+          rand(0.5, 2),
+          0,
+          rand(0.5, 0.9),
+          rand(0.1, 0.2),
+          GOLD[(Math.random() * 4) | 0],
+          true,
+          true,
+        );
+    }
+    this.debris.update(dt);
 
     // Duck blend.
     const ducking = this.slide > 0 && this.started;
@@ -1309,7 +1417,8 @@ export class David3DEngine {
     this.groundY += (onBridge - this.groundY) * (1 - Math.exp(-dt * 14));
 
     // Footstep dust on each contact of the run cycle.
-    const running = !this.over && this.dying <= 0 && this.py <= 0 && this.duckAmt < 0.5;
+    const running =
+      !this.over && this.dying <= 0 && this.py <= 0 && this.duckAmt < 0.5 && this.runBlend > 0.5;
     const steps = Math.floor((this.phase * 2) / 8);
     if (running && steps !== this.lastStep && (this.started || Math.random() < 0.5))
       this.footDust(steps & 1 ? 1 : -1);
@@ -1419,6 +1528,52 @@ export class David3DEngine {
         2.5,
       );
     }
+  }
+
+  /** A ring of dust round David's feet (landing). */
+  private dustRing(n: number, speed: number) {
+    const x = this.px * LANE;
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2 + rand(-0.2, 0.2);
+      const v = speed * rand(0.7, 1.1);
+      this.dust.spawn(
+        x + Math.cos(a) * 0.2,
+        0.06 + this.groundY,
+        Math.sin(a) * 0.2,
+        Math.cos(a) * v,
+        rand(0.3, 0.9),
+        Math.sin(a) * v * 0.7,
+        1.5,
+        rand(0.35, 0.55),
+        rand(0.18, 0.3),
+        pick(DUST),
+        true,
+        false,
+        4,
+      );
+    }
+  }
+
+  /** A little kick of dust when David pushes off to change lanes. */
+  private laneDust(dir: number) {
+    if (this.py > 0.001) return;
+    const x = this.px * LANE;
+    for (let i = 0; i < 4; i++)
+      this.dust.spawn(
+        x + rand(-0.1, 0.1),
+        0.05 + this.groundY,
+        rand(-0.1, 0.2),
+        dir * rand(1, 2.4),
+        rand(0.3, 0.9),
+        rand(0, 0.8),
+        1.5,
+        rand(0.3, 0.45),
+        rand(0.14, 0.22),
+        pick(DUST),
+        true,
+        false,
+        3,
+      );
   }
 
   private footDust(side: number) {
@@ -1569,15 +1724,19 @@ export class David3DEngine {
     // David.
     const p = this.pose;
     p.phase = (this.phase * Math.PI * 2) / 8;
-    p.run = this.over ? 0 : this.dying > 0 ? clamp(this.dying / 0.9, 0, 1) : 1;
+    p.run = this.over ? 0 : this.dying > 0 ? clamp(this.dying / 0.9, 0, 1) : this.runBlend;
     p.lift = this.py + this.groundY;
     p.vy = this.pvy;
     p.duck = this.duckAmt;
     p.hit = this.dying > 0 || this.over ? 1 : clamp(this.hitAnim / 0.38, 0, 1);
-    p.sling = this.slingAnim > 0 ? 1 - this.slingAnim / 0.42 : 0;
-    p.land = clamp(this.landSquash / 0.12, 0, 1);
+    p.sling = this.slingAnim > 0 ? 1 - this.slingAnim / SLING_ANIM : 0;
+    p.land = clamp(this.landSquash / LAND_T, 0, 1);
+    p.takeoff = clamp(this.takeoffAnim / TAKEOFF_T, 0, 1);
+    p.cheer = this.cheerAnim > 0 ? 1 - this.cheerAnim / CHEER_T : 0;
     p.lean = this.lean;
+    p.stone = this.slingCd <= 0 || this.slingAnim > 0;
     p.time = t;
+    p.dt = dt;
     this.david.update(p);
     const dr = this.david.root;
     dr.position.x = this.px * LANE;
@@ -1606,10 +1765,12 @@ export class David3DEngine {
           o.position.set(e.x * LANE + e.fx, Math.abs(Math.sin(e.t * 14)) * 0.3, -e.pos);
           o.rotation.set(0, e.flee > 0 ? -Math.PI / 2 : Math.PI / 2, Math.sin(e.t * 14) * 0.1);
         } else if (e.kind === Kind.Gate) {
-          // Once David is through, the gates drop out of sight so their
-          // signs never fill the screen as the camera passes them.
+          // Once David is through, the doors fade out so their signs never
+          // fill the screen as the camera passes them.
           const behind = this.dist - e.pos;
-          o.visible = behind < 0.6;
+          const a = 1 - clamp((behind - 0.4) / 1.8, 0, 1);
+          o.visible = a > 0.01;
+          this.doors[e.slot].setFade(a);
         } else if (e.vis === Vis.Sheep) {
           o.position.y = Math.max(0, Math.sin(t * 5 + e.phase)) * 0.04;
         }
@@ -1619,10 +1780,20 @@ export class David3DEngine {
     this.mannaMesh.instanceMatrix.needsUpdate = true;
 
     // Stone.
-    if (this.stoneActive) {
+    // It leaves the sling at the release of the throw, then zips from the
+    // hand onto its (unchanged) flight path.
+    const age = this.slingAnim > 0 ? SLING_ANIM - this.slingAnim : 1;
+    const rel = SLING_ANIM * SLING_RELEASE;
+    if (this.stoneActive && age >= rel) {
       this.stone.visible = true;
       const k = this.stoneZ / Z_AHEAD;
-      this.stone.position.set(this.stoneX * LANE, 1.1 + Math.sin(k * Math.PI) * 0.6, -this.stoneZ);
+      const h = clamp((age - rel) / 0.09, 0, 1);
+      const hx = this.px * LANE + 0.25;
+      this.stone.position.set(
+        hx + (this.stoneX * LANE - hx) * h,
+        1.75 + (1.1 + Math.sin(k * Math.PI) * 0.6 - 1.75) * h,
+        -0.2 + (-this.stoneZ + 0.2) * h,
+      );
       this.stone.rotation.set(t * 20, t * 13, 0);
       if (Math.random() < 0.8)
         this.sparks.spawn(
