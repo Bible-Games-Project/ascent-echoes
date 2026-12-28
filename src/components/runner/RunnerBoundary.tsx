@@ -2,17 +2,43 @@ import { Component, lazy, type ReactNode } from "react";
 
 const RELOAD_FLAG = "btr_runner_reload_at";
 
-/**
- * Which runner map to load. The pastoral David map is the default; the
- * original Exodus road prototype is kept intact as the hidden "egypt" map and
- * is only reachable with `?map=egypt` in the URL.
- */
-function wantsEgypt(): boolean {
+type RunnerMap = "david3d" | "pixel" | "egypt";
+
+/** True when the browser can create a WebGL context (the 3D map needs one). */
+function hasWebGL(): boolean {
   try {
-    return new URLSearchParams(window.location.search).get("map") === "egypt";
+    const c = document.createElement("canvas");
+    // three.js needs WebGL 2.
+    const gl = c.getContext("webgl2");
+    if (!gl) return false;
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return true;
   } catch {
     return false;
   }
+}
+
+/**
+ * Which runner map to load. The 3D David map is the default; the 2D pixel-art
+ * version stays reachable with `?map=pixel` (and is the fallback without
+ * WebGL), and the original Exodus road prototype with `?map=egypt`.
+ */
+function pickMap(): RunnerMap {
+  let wanted: string | null = null;
+  try {
+    wanted = new URLSearchParams(window.location.search).get("map");
+  } catch {
+    /* default map */
+  }
+  if (wanted === "egypt") return "egypt";
+  if (wanted === "pixel") return "pixel";
+  return hasWebGL() ? "david3d" : "pixel";
+}
+
+function importMap(map: RunnerMap) {
+  if (map === "egypt") return import("@/components/runner/egypt/RunnerGame");
+  if (map === "pixel") return import("@/components/runner/RunnerGame");
+  return import("@/components/runner/david3d/RunnerGame");
 }
 
 /**
@@ -21,10 +47,7 @@ function wantsEgypt(): boolean {
  * instead of leaving the player on a blank screen.
  */
 export const LazyRunnerGame = lazy(() =>
-  (wantsEgypt()
-    ? import("@/components/runner/egypt/RunnerGame")
-    : import("@/components/runner/RunnerGame")
-  )
+  importMap(pickMap())
     .then((m) => ({ default: m.RunnerGame }))
     .catch((err: unknown) => {
       try {

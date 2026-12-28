@@ -97,10 +97,25 @@ bgp-admin at `templates/agent-docs/`, so ask before adding it.
 
 ## Runner prototype (David pastoral map)
 
-- Default runner: `src/components/runner/` (`RunnerGame.tsx` + `engine.ts`);
-  the Egypt map lives in `runner/egypt/` and loads with `?map=egypt`
-  (`RunnerBoundary.tsx` picks it). Keep both working.
-- `engine.ts` is a top-down 3/4 vertical scroller (no depth scaling: every
+- Three maps, picked in `RunnerBoundary.tsx` (lazy imports): the default 3D
+  map in `runner/david3d/` (three.js, WebGL 2), the 2D pixel map
+  (`runner/RunnerGame.tsx` + `engine.ts`, `?map=pixel`, also the fallback
+  without WebGL 2) and Egypt (`runner/egypt/`, `?map=egypt`). Keep all three
+  working. The UI (HUD, question card, title, summary) is shared in
+  `RunnerShell.tsx`; each map only supplies an engine via `RunnerEngineSpec`.
+- 3D map: `david3d/engine.ts` ports the 2D rules 1:1 (same constants; track
+  space is `world.track.position.z = dist`, entities at `z = -pos`, David
+  at the origin facing -z). `world.ts` streams pooled InstancedMesh scenery
+  and ground chunks; `david.ts` is a procedural low-poly David; `models.ts`
+  has the procedural props; Kenney CC0 props are baked into
+  `src/assets/runner/david3d/props.glb` (see CREDITS.md there). three.js
+  must stay in the lazy runner chunk. Headless Chromium uses SwiftShader
+  (CPU): ~7-10 fps there is normal, judge looks, not speed; count rAF calls
+  for real fps (the engine's `fps` is smoothed). Engine `dt` is clamped, so
+  headless game time runs slow: poll state (`qState`, `gatePos - dist`,
+  `over`) instead of fixed waits. `openGame` from play.mjs needs the
+  HTTP(S)_PROXY env vars unset to reach 127.0.0.1.
+- `engine.ts` (2D) is a top-down 3/4 vertical scroller (no depth scaling: every
   sprite uses the same pixel scale) drawn into a low-res buffer (~195x422 on a
   phone, integer upscale, smoothing off). Ground rows start at `HZ`
   (`HORIZON` = 25% of the height); above it `pastureBackdrop.ts` bakes the
@@ -129,4 +144,5 @@ bgp-admin at `templates/agent-docs/`, so ask before adding it.
   image work (Python is not installed).
 - `bun run build` with `NODE_OPTIONS=--max-old-space-size=700` runs out of
   memory in the SSR step (also on older commits); 1536 MB works. Delete the
-  `core` file it dumps in the repo root.
+  `core` file it dumps in the repo root. The container has a 2.5 GB memory
+  limit: stop a running vite dev server before building.
