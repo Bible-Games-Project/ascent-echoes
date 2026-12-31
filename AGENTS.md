@@ -106,10 +106,16 @@ bgp-admin at `templates/agent-docs/`, so ask before adding it.
 - 3D map: `david3d/engine.ts` ports the 2D rules 1:1 (same constants; track
   space is `world.track.position.z = dist`, entities at `z = -pos`, David
   at the origin facing -z). `world.ts` streams pooled InstancedMesh scenery
-  and ground chunks; `david.ts` is a procedural chibi David (smooth
-  `GeoBuilder(true)` parts, MeshToonMaterial with a 3-step ramp and rim
-  light, inverted-hull ink outline, spring-driven hair/skirt/bag/sling; the
-  pose is all in `update(DavidPose)`, no allocations). On the title he idles,
+  and ground chunks; `david.ts` drives `src/assets/runner/david3d/david.glb`
+  (KayKit CC0 Ranger reskinned as David: one SkinnedMesh, one 512 px
+  texture, KayKit clips; baked by an out-of-repo gltf-transform script, see
+  CREDITS.md). Clips are split into upper/lower actions and driven by hand
+  (`weight` + `time`, then `mixer.update(0)`), so `update(DavidPose)` is
+  deterministic and allocation free; lean, bank, squash and the hand-bone
+  sling are procedural on top. Skinned materials (and the custom depth
+  material) patch `textureSize(boneTexture)` to a constant because
+  SwiftShader breaks on it. Pose `down` (0..1) plays the last-life fall.
+  On the title he idles,
   faces the front-right camera and waves. `doors.ts` has the answer doors
   (hinged leaves that swing open with gold glow on the right answer, swap to
   splintered stubs on a smash) and the pooled `Debris` InstancedMesh; the

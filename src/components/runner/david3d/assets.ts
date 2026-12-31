@@ -1,9 +1,12 @@
-// Loads the baked Kenney props (one GLB, one vertex-coloured mesh per prop;
-// see src/assets/runner/david3d/CREDITS.md) into flat-shaded geometries.
+// Loads the map's two GLB files (see src/assets/runner/david3d/CREDITS.md):
+// the baked Kenney props (one vertex-coloured mesh per prop), parsed into
+// flat-shaded geometries, and David (one skinned, textured mesh and his clips).
 
 import { Mesh, type BufferGeometry } from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import propsUrl from "@/assets/runner/david3d/props.glb?url";
+import davidUrl from "@/assets/runner/david3d/david.glb?url";
+import type { DavidModel } from "./david";
 import { flatten } from "./geo";
 
 export type PropName =
@@ -50,16 +53,30 @@ export type PropName =
 
 export type PropGeos = Map<string, BufferGeometry>;
 
-let cache: Promise<ArrayBuffer> | null = null;
+export interface David3DFiles {
+  props: ArrayBuffer;
+  david: ArrayBuffer;
+}
 
-/** Fetches the props file (cached; a failure can be retried). */
-export function loadDavid3DAssets(): Promise<ArrayBuffer> {
+/** Everything the engine needs, parsed (each engine owns and disposes its own). */
+export interface David3DAssets {
+  props: PropGeos;
+  david: DavidModel;
+}
+
+let cache: Promise<David3DFiles> | null = null;
+
+const fetchBuffer = (url: string) =>
+  fetch(url).then((r) => {
+    if (!r.ok) throw new Error(`Failed to load ${url}`);
+    return r.arrayBuffer();
+  });
+
+/** Fetches both files (cached; a failure can be retried). */
+export function loadDavid3DAssets(): Promise<David3DFiles> {
   if (!cache) {
-    cache = fetch(propsUrl)
-      .then((r) => {
-        if (!r.ok) throw new Error(`Failed to load ${propsUrl}`);
-        return r.arrayBuffer();
-      })
+    cache = Promise.all([fetchBuffer(propsUrl), fetchBuffer(davidUrl)])
+      .then(([props, david]) => ({ props, david }))
       .catch((err) => {
         cache = null;
         throw err;
@@ -68,8 +85,17 @@ export function loadDavid3DAssets(): Promise<ArrayBuffer> {
   return cache;
 }
 
+/** Parses the fetched files into fresh props and a fresh David. */
+export async function parseDavid3DAssets(files: David3DFiles): Promise<David3DAssets> {
+  const [props, gltf] = await Promise.all([
+    parseProps(files.props),
+    new GLTFLoader().parseAsync(files.david.slice(0), ""),
+  ]);
+  return { props, david: { scene: gltf.scene, animations: gltf.animations } };
+}
+
 /** Parses the props into fresh geometries (each engine owns and disposes its own). */
-export async function parseProps(data: ArrayBuffer): Promise<PropGeos> {
+async function parseProps(data: ArrayBuffer): Promise<PropGeos> {
   const gltf = await new GLTFLoader().parseAsync(data.slice(0), "");
   const out: PropGeos = new Map();
   gltf.scene.updateMatrixWorld(true);

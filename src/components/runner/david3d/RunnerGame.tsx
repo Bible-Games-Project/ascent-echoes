@@ -1,12 +1,12 @@
 import { lazy, Suspense, useState } from "react";
 import type { Language } from "@/components/game/questionBank";
 import { RunnerShell, type RunnerEngineSpec } from "../RunnerShell";
-import { loadDavid3DAssets, parseProps, type PropGeos } from "./assets";
+import { loadDavid3DAssets, parseDavid3DAssets, type David3DAssets } from "./assets";
 import { David3DEngine } from "./engine";
 
-const ENGINE_3D: RunnerEngineSpec<PropGeos> = {
-  load: async () => parseProps(await loadDavid3DAssets()),
-  create: (canvas, props, lang, cb) => new David3DEngine(canvas, props, lang, cb),
+const ENGINE_3D: RunnerEngineSpec<David3DAssets> = {
+  load: async () => parseDavid3DAssets(await loadDavid3DAssets()),
+  create: (canvas, assets, lang, cb) => new David3DEngine(canvas, assets, lang, cb),
 };
 
 const PixelRunner = lazy(() => import("../RunnerGame").then((m) => ({ default: m.RunnerGame })));

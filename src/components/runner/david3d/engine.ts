@@ -45,7 +45,7 @@ import { sfx } from "@/lib/sfx";
 import { readingDelay, type RunnerCallbacks, type RunnerHud } from "../engine";
 import { RunnerQuestionFeed } from "../runnerQuestions";
 import { PIXEL_FONT_STACK } from "../runnerAssets";
-import type { PropGeos } from "./assets";
+import type { David3DAssets } from "./assets";
 import { David, type DavidPose } from "./david";
 import { Debris, Door, DoorKit, DOOR_H, SIGN_H, SIGN_W } from "./doors";
 import { Particles } from "./fx";
@@ -320,6 +320,7 @@ export class David3DEngine {
     lift: 0,
     vy: 0,
     duck: 0,
+    down: 0,
     hit: 0,
     sling: 0,
     land: 0,
@@ -338,7 +339,7 @@ export class David3DEngine {
 
   constructor(
     private canvas: HTMLCanvasElement,
-    props: PropGeos,
+    assets: David3DAssets,
     private lang: Language,
     private cb: RunnerCallbacks,
   ) {
@@ -383,13 +384,14 @@ export class David3DEngine {
     rim.position.set(6, 5, -12);
     scene.add(rim);
 
+    const props = assets.props;
     this.propMat = new MeshLambertMaterial({ vertexColors: true });
     this.mats.push(this.propMat);
     const skySun = new Vector3(-0.55, 0.16, -1);
     this.world = new World(props, this.propMat, skySun);
     scene.add(this.world.backdrop, this.world.track);
 
-    this.david = new David();
+    this.david = new David(assets.david);
     scene.add(this.david.root);
 
     // Obstacles.
@@ -1729,6 +1731,7 @@ export class David3DEngine {
     p.vy = this.pvy;
     p.duck = this.duckAmt;
     p.hit = this.dying > 0 || this.over ? 1 : clamp(this.hitAnim / 0.38, 0, 1);
+    p.down = this.over ? 1 : this.dying > 0 ? 1 - clamp(this.dying / 0.9, 0, 1) : 0;
     p.sling = this.slingAnim > 0 ? 1 - this.slingAnim / SLING_ANIM : 0;
     p.land = clamp(this.landSquash / LAND_T, 0, 1);
     p.takeoff = clamp(this.takeoffAnim / TAKEOFF_T, 0, 1);
